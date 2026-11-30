@@ -15,7 +15,7 @@ libraryDependencies ++= Seq(
 )
 ```
 
-Eru builds against Scala 3.8.4 on JDK 25.
+Eru builds against Scala 3.9.0 on JDK 25.
 
 ## Quick Start
 
