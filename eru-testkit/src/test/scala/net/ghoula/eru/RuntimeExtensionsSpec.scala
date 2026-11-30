@@ -1,24 +1,43 @@
 package net.ghoula.eru
 
 import java.time.Duration
-import java.util.concurrent.TimeoutException
+import java.util.concurrent.{CyclicBarrier, TimeUnit, TimeoutException}
 
 import net.ghoula.eru.prelude.*
-import net.ghoula.eru.test.EruTestSuite
+import net.ghoula.eru.test.{EruTest, EruTestSuite, TestClock}
 
 /** Comprehensive test suite for RuntimeExtensions functionality.
   *
   * Validates all extension methods that enrich the Eru API with concurrency operations, timeout
   * handling, retry policies, runner conveniences, and constructors for runtime coordination types.
   * Tests ensure proper integration with implicit EruRuntime instances and verify structured
-  * concurrency semantics.
-  *
-  * Timing-based concurrency assertions (zipPar, parSequence, parTraverse) assume the JVM backend
-  * with VirtualThreads and bound elapsed time well below the sequential sum of the underlying
-  * sleeps to prove concurrency. Error-propagation assertions compare via toString.contains because
-  * a failure may surface as the typed error or wrapped in a defect.
+  * concurrency semantics. Logical-time behavior uses TestClockBackend, while a barrier verifies
+  * overlapping execution on the default JVM runtime. Error-propagation assertions compare via
+  * toString.contains because a failure may surface as the typed error or wrapped in a defect.
   */
 class RuntimeExtensionsSpec extends EruTestSuite {
+
+  private def awaitScheduled(clock: TestClock, count: Int): Unit = {
+    var spins = 0
+    while (clock.pendingCount != count && spins < 2000) {
+      Thread.sleep(1L)
+      spins += 1
+    }
+    assertEquals(clock.pendingCount, count, s"expected $count scheduled callbacks")
+  }
+
+  private def withTestRuntime[A](test: (TestClock, EruRuntime) => A): A = {
+    val clock = TestClock.create()
+    val runtime = EruTest.testRuntime(clock)
+    try test(clock, runtime)
+    finally {
+      val _ = clock.completeAll
+      runtime.cleanup()
+    }
+  }
+
+  private def awaitExit[E, A](fiber: Fiber[E, A]): Exit[E, A] =
+    fiber.await.unsafeRunSync()
 
   test("fork extension creates concurrent fiber") {
     val effect = Eru.succeed(42)
@@ -77,16 +96,30 @@ class RuntimeExtensionsSpec extends EruTestSuite {
     }
   }
 
-  test("zipPar extension runs effects concurrently") {
-    val start = System.nanoTime()
-    val effect1 = RuntimeExtensions.sleep(Duration.ofMillis(25)).map(_ => "first")
-    val effect2 = RuntimeExtensions.sleep(Duration.ofMillis(25)).map(_ => "second")
+  test("zipPar extension completes both logical sleeps and preserves result order") {
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val effect1 = RuntimeExtensions.sleep(Duration.ofMillis(25)).map(_ => "first")
+      val effect2 = RuntimeExtensions.sleep(Duration.ofMillis(25)).map(_ => "second")
+      val fiber = runtime.fork(effect1.zipPar(effect2)).unsafeRunSync()
 
-    val result = effect1.zipPar(effect2).unsafeRunSync()
-    val elapsed = (System.nanoTime() - start) / 1_000_000L
+      awaitScheduled(clock, 2)
+      assertEquals(clock.pendingCount, 2, "both zipPar effects must be scheduled before time advances")
+      clock.advance(Duration.ofMillis(25))
 
+      assertEquals(awaitExit(fiber), Exit.Success(("first", "second")))
+    }
+  }
+
+  test("zipPar extension overlaps effects on the default JVM runtime") {
+    val rendezvous = new CyclicBarrier(2)
+    def arrive(value: String): Eru[Throwable, String] = Eru.effect {
+      val _ = rendezvous.await(10, TimeUnit.SECONDS)
+      value
+    }
+
+    val result = arrive("first").zipPar(arrive("second")).unsafeRunSync()
     assertEquals(result, ("first", "second"))
-    assert(elapsed < 45L, s"zipPar should be concurrent, took ${elapsed}ms")
   }
 
   test("zipPar extension propagates failures") {
@@ -100,35 +133,53 @@ class RuntimeExtensionsSpec extends EruTestSuite {
   }
 
   test("race extension returns first completing effect") {
-    val slow = RuntimeExtensions.sleep(Duration.ofMillis(50)).map(_ => "slow")
-    val fast = RuntimeExtensions.sleep(Duration.ofMillis(5)).map(_ => "fast")
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val slow = RuntimeExtensions.sleep(Duration.ofMillis(50)).map(_ => "slow")
+      val fast = RuntimeExtensions.sleep(Duration.ofMillis(5)).map(_ => "fast")
+      val fiber = runtime.fork(slow.race(fast)).unsafeRunSync()
 
-    val result = slow.race(fast).unsafeRunSync()
+      awaitScheduled(clock, 2)
+      clock.advance(Duration.ofMillis(10))
 
-    result match {
-      case Right("fast") => ()
-      case other => munit.Assertions.fail(s"Expected Right('fast'), got: $other")
+      assertEquals(awaitExit(fiber), Exit.Success(Right("fast")))
     }
   }
 
   test("race extension propagates winner's failure") {
-    val success = RuntimeExtensions.sleep(Duration.ofMillis(50)).map(_ => "success")
-    val failure = Eru.fail("fast-error")
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val success = RuntimeExtensions.sleep(Duration.ofMillis(50)).map(_ => "success")
+      val failure = RuntimeExtensions.sleep(Duration.ofMillis(5)).flatMap(_ => Eru.fail("fast-error"))
+      val fiber = runtime.fork(success.race(failure)).unsafeRunSync()
 
-    val exception = intercept[EruException[String]] {
-      success.race(failure).unsafeRunSync()
+      awaitScheduled(clock, 2)
+      clock.advance(Duration.ofMillis(10))
+
+      awaitExit(fiber) match {
+        case Exit.Failure("fast-error") => ()
+        case other => fail(s"Expected the fast failure, got: $other")
+      }
     }
-    assertEquals(exception.error, "fast-error")
   }
 
   test("timeout extension fails on slow computation") {
-    val slowEffect = RuntimeExtensions.sleep(Duration.ofMillis(100))
-    val timedOut = slowEffect.timeout(Duration.ofMillis(10))
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val slowEffect = RuntimeExtensions.sleep(Duration.ofMillis(100))
+      val fiber = runtime.fork(slowEffect.timeout(Duration.ofMillis(10))).unsafeRunSync()
 
-    val exception = intercept[TimeoutException] {
-      timedOut.unsafeRunSync()
+      awaitScheduled(clock, 2)
+      clock.advance(Duration.ofMillis(10))
+
+      awaitExit(fiber) match {
+        case Exit.Die(exception: TimeoutException) =>
+          assert(exception.getMessage.contains("Operation timed out"))
+        case Exit.Failure(exception: TimeoutException) =>
+          assert(exception.getMessage.contains("Operation timed out"))
+        case other => fail(s"Expected a timeout, got: $other")
+      }
     }
-    assert(exception.getMessage.contains("Operation timed out"))
   }
 
   test("timeout extension succeeds on fast computation") {
@@ -140,11 +191,16 @@ class RuntimeExtensionsSpec extends EruTestSuite {
   }
 
   test("timeoutTo extension provides fallback on timeout") {
-    val slowEffect = RuntimeExtensions.sleep(Duration.ofMillis(100)).map(_ => "slow")
-    val withFallback = slowEffect.timeoutTo(Duration.ofMillis(10), "fallback")
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val slowEffect = RuntimeExtensions.sleep(Duration.ofMillis(100)).map(_ => "slow")
+      val fiber = runtime.fork(slowEffect.timeoutTo(Duration.ofMillis(10), "fallback")).unsafeRunSync()
 
-    val result = withFallback.unsafeRunSync()
-    assertEquals(result, "fallback")
+      awaitScheduled(clock, 2)
+      clock.advance(Duration.ofMillis(10))
+
+      assertEquals(awaitExit(fiber), Exit.Success("fallback"))
+    }
   }
 
   test("timeoutTo extension returns original on fast completion") {
@@ -194,24 +250,34 @@ class RuntimeExtensionsSpec extends EruTestSuite {
   }
 
   test("retryWithBackoff extension uses exponential backoff") {
-    var attempts = 0
-    val startTime = System.nanoTime()
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      var attempts = 0
+      val baseDelay = Duration.ofMillis(1)
 
-    def failingEffect: Eru[String, String] =
-      Eru.effect {
-        attempts += 1
-        throw new RuntimeException(s"Attempt $attempts")
-      }.mapError(_.getMessage)
+      def failingEffect: Eru[String, String] =
+        Eru.effect {
+          attempts += 1
+          throw new RuntimeException(s"Attempt $attempts")
+        }.mapError(_.getMessage)
 
-    val result = failingEffect.retryWithBackoff(Duration.ofMillis(1), 1).attempt.unsafeRunSync()
+      val fiber = runtime.fork(failingEffect.retryWithBackoff(baseDelay, 2)).unsafeRunSync()
 
-    val elapsed = (System.nanoTime() - startTime) / 1_000_000L
-    result match {
-      case Result.Success(_) =>
-        munit.Assertions.fail("Effect should not succeed")
-      case Result.Failure(_) =>
-        assert(attempts >= 1, s"Should have made at least 1 attempt, got: $attempts")
-        assert(elapsed >= 0L, s"Test should complete, took ${elapsed}ms")
+      awaitScheduled(clock, 1)
+      assertEquals(attempts, 1)
+      assertEquals(clock.nextScheduled, Some(clock.currentTime.plus(baseDelay)))
+      clock.advance(Duration.ofMillis(1))
+
+      awaitScheduled(clock, 1)
+      assertEquals(attempts, 2)
+      assertEquals(clock.nextScheduled, Some(clock.currentTime.plus(baseDelay.multipliedBy(2))))
+      clock.advance(baseDelay.multipliedBy(2))
+
+      awaitExit(fiber) match {
+        case Exit.Failure("Attempt 3") => ()
+        case other => fail(s"Expected the third attempt to fail, got: $other")
+      }
+      assertEquals(attempts, 3)
     }
   }
 
@@ -422,54 +488,73 @@ class RuntimeExtensionsSpec extends EruTestSuite {
   }
 
   test("sleep function pauses execution") {
-    val start = System.nanoTime()
-    RuntimeExtensions.sleep(Duration.ofMillis(25)).unsafeRunSync()
-    val elapsed = (System.nanoTime() - start) / 1_000_000L
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val fiber = runtime.fork(RuntimeExtensions.sleep(Duration.ofMillis(25)).map(_ => "awake")).unsafeRunSync()
 
-    assert(elapsed >= 15L && elapsed <= 50L, s"Sleep took ${elapsed}ms, expected ~25ms")
+      awaitScheduled(clock, 1)
+      clock.advance(Duration.ofMillis(24))
+      assertEquals(clock.pendingCount, 1, "sleep must remain pending before its target")
+
+      clock.advance(Duration.ofMillis(1))
+      assertEquals(awaitExit(fiber), Exit.Success("awake"))
+      assertEquals(clock.pendingCount, 0)
+    }
   }
 
   test("parSequence function executes effects concurrently") {
-    val effects = List(
-      RuntimeExtensions.sleep(Duration.ofMillis(20)).map(_ => "first"),
-      RuntimeExtensions.sleep(Duration.ofMillis(10)).map(_ => "second"),
-      RuntimeExtensions.sleep(Duration.ofMillis(15)).map(_ => "third")
-    )
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val effects = List(
+        RuntimeExtensions.sleep(Duration.ofMillis(20)).map(_ => "first"),
+        RuntimeExtensions.sleep(Duration.ofMillis(10)).map(_ => "second"),
+        RuntimeExtensions.sleep(Duration.ofMillis(15)).map(_ => "third")
+      )
+      val fiber = runtime.fork(RuntimeExtensions.parSequence(effects)).unsafeRunSync()
 
-    val start = System.nanoTime()
-    val results = RuntimeExtensions.parSequence(effects).unsafeRunSync()
-    val elapsed = (System.nanoTime() - start) / 1_000_000L
+      awaitScheduled(clock, 3)
+      assertEquals(clock.pendingCount, 3, "all parSequence effects must be scheduled before time advances")
+      clock.advance(Duration.ofMillis(20))
 
-    assertEquals(results, List("first", "second", "third"))
-    assert(elapsed < 35L, s"parSequence should be concurrent, took ${elapsed}ms")
+      assertEquals(awaitExit(fiber), Exit.Success(List("first", "second", "third")))
+    }
   }
 
   test("parTraverse function processes inputs concurrently") {
-    val inputs = List(20, 10, 15)
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val inputs = List(20, 10, 15)
+      val fiber = runtime
+        .fork(
+          RuntimeExtensions.parTraverse(inputs) { millis =>
+            RuntimeExtensions.sleep(Duration.ofMillis(millis.toLong)).map(_ => millis * 2)
+          }
+        )
+        .unsafeRunSync()
 
-    val start = System.nanoTime()
-    val results = RuntimeExtensions
-      .parTraverse(inputs) { millis =>
-        RuntimeExtensions.sleep(Duration.ofMillis(millis.toLong)).map(_ => millis * 2)
-      }
-      .unsafeRunSync()
-    val elapsed = (System.nanoTime() - start) / 1_000_000L
+      awaitScheduled(clock, 3)
+      assertEquals(clock.pendingCount, 3, "all parTraverse effects must be scheduled before time advances")
+      clock.advance(Duration.ofMillis(20))
 
-    assertEquals(results, List(40, 20, 30))
-    assert(elapsed < 35L, s"parTraverse should be concurrent, took ${elapsed}ms")
+      assertEquals(awaitExit(fiber), Exit.Success(List(40, 20, 30)))
+    }
   }
 
   test("raceAll function returns first completing effect with index") {
-    val effects = List(
-      RuntimeExtensions.sleep(Duration.ofMillis(50)).map(_ => "slow"),
-      RuntimeExtensions.sleep(Duration.ofMillis(5)).map(_ => "fast"),
-      RuntimeExtensions.sleep(Duration.ofMillis(100)).map(_ => "slowest")
-    )
+    withTestRuntime { (clock, runtime) =>
+      given EruRuntime = runtime
+      val effects = List(
+        RuntimeExtensions.sleep(Duration.ofMillis(50)).map(_ => "slow"),
+        RuntimeExtensions.sleep(Duration.ofMillis(5)).map(_ => "fast"),
+        RuntimeExtensions.sleep(Duration.ofMillis(100)).map(_ => "slowest")
+      )
+      val fiber = runtime.fork(RuntimeExtensions.raceAll(effects)).unsafeRunSync()
 
-    val (result, index) = RuntimeExtensions.raceAll(effects).unsafeRunSync()
+      awaitScheduled(clock, 3)
+      clock.advance(Duration.ofMillis(10))
 
-    assertEquals(result, "fast")
-    assertEquals(index, 1)
+      assertEquals(awaitExit(fiber), Exit.Success(("fast", 1)))
+    }
   }
 
   test("foreachParN function limits concurrency") {
