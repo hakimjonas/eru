@@ -103,7 +103,7 @@ class EruObserverSpec extends munit.FunSuite {
     val obs = new CollectingObserver
     val ex = new RuntimeException("boom")
     intercept[RuntimeException] {
-      Eru.effect[Int](throw ex).unsafeRunSyncWith(obs)
+      Eru.defect[Int](ex).unsafeRunSyncWith(obs)
     }
     assertEquals(obs.events.size, 2)
     val start = obs.events.head
@@ -117,6 +117,20 @@ class EruObserverSpec extends munit.FunSuite {
         assertEquals(s, scope)
         assertEquals(t, ex)
       case other => fail(s"Expected ProgramEnd Defect, got $other")
+    }
+  }
+
+  test("a typed Throwable failure emits ProgramEnd TypedFailure") {
+    val obs = new CollectingObserver
+    val ex = new RuntimeException("boom")
+
+    intercept[RuntimeException](Eru.effect[Int](throw ex).unsafeRunSyncWith(obs))
+
+    obs.events match {
+      case EruEvent.ProgramStart(scope) :: EruEvent.ProgramEnd(scope2, Outcome.TypedFailure(t)) :: Nil =>
+        assertEquals(scope2, scope)
+        assertEquals(t, ex)
+      case other => fail(s"Expected TypedFailure, got $other")
     }
   }
 

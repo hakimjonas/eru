@@ -56,14 +56,19 @@ final class ObservabilitySpec extends munit.FunSuite {
     * Tests that the observability system emits appropriate events for computations that fail with
     * untyped exceptions (defects).
     */
-  test("observer sees ProgramStart and ProgramEnd(Defect) on Throwable") {
+  test("observer sees ProgramStart and ProgramEnd(Defect) on a defect") {
     val boom = new RuntimeException("kapow")
-    val exit = Eru.effect[Int](throw boom).runIsolatedExit
-    exit match {
-      case Exit.Die(throwable) =>
-        assertEquals(throwable.getClass, boom.getClass)
-        assertEquals(throwable.getMessage, boom.getMessage)
-      case other => fail(s"Expected Die, got: $other")
+    var events = List.empty[EruEvent]
+    val obs: EruObserver = new EruObserver { def onEvent(e: EruEvent): Unit = events = e :: events }
+
+    val thrown = intercept[RuntimeException](Eru.defect[Int](boom).runIsolatedExitWith(obs))
+    assertEquals(thrown, boom)
+
+    events.reverse match {
+      case EruEvent.ProgramStart(scopeId) :: EruEvent.ProgramEnd(scopeId2, EruObserver.Outcome.Defect(t)) :: Nil =>
+        assertEquals(scopeId2, scopeId)
+        assertEquals(t, boom)
+      case other => fail(s"unexpected events: $other")
     }
   }
 

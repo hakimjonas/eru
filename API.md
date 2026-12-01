@@ -12,8 +12,15 @@ The foundational effect type representing a computation that may fail with error
 // Core constructors
 Eru.succeed[A](value: A): Eru[Nothing, A]
 Eru.fail[E](error: E): Eru[E, Nothing]
+Eru.defect[A](throwable: Throwable): Eru[Nothing, A]
 Eru.effect[A](computation: => A): Eru[Throwable, A]
 Eru.blocking[A](computation: => A): Eru[Throwable, A]
+
+// Failure versus defect
+// A typed error, including a Throwable, stays in the error channel. A defect, created with
+// Eru.defect, bypasses attempt/mapError/recover, runs ensure/bracket finalizers, and is rethrown
+// at the run boundary. At an Exit boundary a typed Throwable is Exit.Failure and a defect is
+// Exit.Die.
 
 // Iterative builders (stack-safe)
 Eru.iterate[E, A](initial: A)(f: A => Eru[E, A])(predicate: A => Boolean): Eru[E, A]
@@ -166,6 +173,8 @@ Constructors and scheduling primitives live on the `Eru` companion and are avail
 Eru.ref[A](initial: A): Eru[Nothing, Ref[A]]
 Eru.deferred[A]: Eru[Nothing, Deferred[A]]
 Eru.promise[E, A]: Eru[Nothing, Promise[E, A]]
+// Promise defect completion: complete(Eru.defect(t)) stores Exit.Die(t), wakes waiters, and
+// defects the caller; await then defects and poll returns Some(Die(t)).
 Eru.semaphore(n: Long): Eru[Nothing, Semaphore]
 Eru.queue[A](capacity: Int): Eru[Nothing, Queue[A]]
 Eru.unboundedQueue[A]: Eru[Nothing, Queue[A]]
@@ -182,6 +191,8 @@ KeyedSemaphore.make[K](permitsPerKey: Long): Eru[Nothing, KeyedSemaphore[K]]  //
 // Timer primitives (hashed timer wheel)
 Eru.at[E, A](epochMillis: Long)(effect: => Eru[E, A]): Eru[Nothing, Unit]  // Fire-and-forget at absolute time
 Eru.after[E, A](delay: java.time.Duration)(effect: => Eru[E, A]): Eru[Nothing, Unit] // Fire-and-forget after delay
+// A fatal defect is rethrown on the timer thread; a non-fatal defect goes to the JVM
+// uncaught-exception handler.
 ```
 
 
@@ -212,6 +223,10 @@ enum Exit[+E, +A] {
 }
 ```
 
+`Failure` carries a typed error, including a `Throwable`. `Die` carries a defect: a `Throwable`
+that bypassed the error channel. A defect is rethrown at the run boundary and is not represented in
+`Result`.
+
 ### `Result[E, A]`
 
 Simpler result type for basic success/failure scenarios:
@@ -222,6 +237,9 @@ enum Result[+E, +A] {
   case Failure(error: E)
 }
 ```
+
+`Result.toExit` maps every `Failure(error)` to `Exit.Failure(error)`, including a `Throwable`.
+`Exit.Die` is reserved for defects and is not represented in `Result`.
 
 ### `InterruptCause`
 

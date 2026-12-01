@@ -73,7 +73,7 @@ class FiberErrorPropagationSpec extends EruTestSuite {
 
   test("defect (exception) in child fiber is captured in Die exit") {
     val exception = new IllegalArgumentException("invalid input")
-    val childEffect = Eru.effect(throw exception)
+    val childEffect = Eru.defect[Int](exception)
 
     val parentEffect = for {
       childFiber <- childEffect.fork
@@ -100,7 +100,7 @@ class FiberErrorPropagationSpec extends EruTestSuite {
       result <- childExit match {
         case Exit.Success(value) => Eru.succeed(value)
         case Exit.Failure(error) => Eru.fail(error)
-        case Exit.Die(t) => Eru.effect(throw t)
+        case Exit.Die(t) => Eru.defect(t)
         case Exit.Interrupt(_, _) => Eru.succeed("interrupted")
       } recoverWith {
         case "recoverable error" => Eru.succeed(recoveredValue)
@@ -126,7 +126,7 @@ class FiberErrorPropagationSpec extends EruTestSuite {
       result <- (childExit match {
         case Exit.Success(value) => Eru.succeed(value)
         case Exit.Failure(error) => Eru.fail(error)
-        case Exit.Die(t) => Eru.effect(throw t)
+        case Exit.Die(t) => Eru.defect(t)
         case Exit.Interrupt(_, _) => Eru.succeed("interrupted")
       }).attempt.map {
         case Result.Success(value) => s"unexpected success: $value"
@@ -255,7 +255,7 @@ class FiberErrorPropagationSpec extends EruTestSuite {
       deepResult <- deepExit match {
         case Exit.Success(value) => Eru.succeed(value)
         case Exit.Failure(error) => Eru.fail(error)
-        case Exit.Die(t) => Eru.effect(throw t)
+        case Exit.Die(t) => Eru.defect(t)
         case Exit.Interrupt(_, _) => Eru.succeed("interrupted")
       }
     } yield s"middle processed: $deepResult"
@@ -291,7 +291,7 @@ class FiberErrorPropagationSpec extends EruTestSuite {
       result <- (deepExit match {
         case Exit.Success(value) => Eru.succeed(value)
         case Exit.Failure(error) => Eru.fail(error)
-        case Exit.Die(t) => Eru.effect(throw t)
+        case Exit.Die(t) => Eru.defect(t)
         case Exit.Interrupt(_, _) => Eru.succeed("interrupted")
       }).recoverWith {
         case "original error" => Eru.succeed(recoveredValue)
@@ -305,7 +305,7 @@ class FiberErrorPropagationSpec extends EruTestSuite {
       result <- middleExit match {
         case Exit.Success(value) => Eru.succeed(value)
         case Exit.Failure(error) => Eru.fail(error)
-        case Exit.Die(t) => Eru.effect(throw t)
+        case Exit.Die(t) => Eru.defect(t)
         case Exit.Interrupt(_, _) => Eru.succeed("interrupted")
       }
     } yield result
@@ -369,16 +369,12 @@ class FiberErrorPropagationSpec extends EruTestSuite {
       "fromExit should preserve typed failures"
     )
 
-    dieResult.attempt.unsafeRunSync() match {
-      case Result.Failure(throwable: Throwable) =>
-        assertEquals(
-          throwable,
-          runtimeException,
-          "fromExit should re-throw the original exception for Die cases"
-        )
-      case other =>
-        fail(s"Expected fromExit to propagate Die as throwable failure but got: $other")
-    }
+    val dieThrown = intercept[RuntimeException](dieResult.attempt.unsafeRunSync())
+    assertEquals(
+      dieThrown,
+      runtimeException,
+      "fromExit should re-throw the original exception for Die cases"
+    )
 
     val fiberId = FiberId.fresh()
     val interruptCause = InterruptCause.Cancelled(Some("test cancellation"))
@@ -394,7 +390,7 @@ class FiberErrorPropagationSpec extends EruTestSuite {
   test("fiber error isolation - errors in one fiber do not corrupt others") {
     val errorEffect = Eru.fail("isolated error")
     val successEffect = Eru.succeed("isolated success")
-    val defectEffect = Eru.effect(throw new RuntimeException("isolated defect"))
+    val defectEffect = Eru.defect[String](new RuntimeException("isolated defect"))
 
     val compositeEffect = for {
       errorFiber <- errorEffect.fork
@@ -440,15 +436,11 @@ class FiberErrorPropagationSpec extends EruTestSuite {
             (childExit match {
               case Exit.Success(value) => Eru.succeed(value)
               case Exit.Failure(error) => Eru.fail(error)
-              case Exit.Die(t) => Eru.effect(throw t)
+              case Exit.Die(t) => Eru.defect(t)
               case Exit.Interrupt(_, _) => Eru.succeed("interrupted")
             }).attempt.flatMap {
               case Result.Success(value) => Eru.succeed(value)
-              case Result.Failure(error) =>
-                error match {
-                  case stringError: String => Eru.fail(stringError)
-                  case throwable: Throwable => Eru.fail(throwable.getMessage)
-                }
+              case Result.Failure(error) => Eru.fail(error)
             }
           }
         } yield s"level-$depth: $result"

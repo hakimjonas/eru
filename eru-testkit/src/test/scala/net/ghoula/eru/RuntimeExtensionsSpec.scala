@@ -281,10 +281,10 @@ class RuntimeExtensionsSpec extends EruTestSuite {
     }
   }
 
-  test("runExit extension returns Exit instead of throwing") {
+  test("runExit extension returns Exit for typed results and throws for a defect") {
     val success = Eru.succeed(42)
     val failure = Eru.fail("error")
-    val defect = Eru.effect(throw new RuntimeException("defect"))
+    val defect = Eru.defect[Int](new RuntimeException("defect"))
 
     val successExit = success.runExit()
     assertEquals(successExit, Exit.Success(42))
@@ -292,11 +292,8 @@ class RuntimeExtensionsSpec extends EruTestSuite {
     val failureExit = failure.runExit()
     assertEquals(failureExit, Exit.Failure("error"))
 
-    val defectExit = defect.runExit()
-    defectExit match {
-      case Exit.Die(throwable) => assert(throwable.getMessage.contains("defect"))
-      case other => munit.Assertions.fail(s"Expected Die, got: $other")
-    }
+    val thrown = intercept[RuntimeException](defect.runExit())
+    assert(thrown.getMessage.contains("defect"))
   }
 
   test("runWith extension integrates with observer") {

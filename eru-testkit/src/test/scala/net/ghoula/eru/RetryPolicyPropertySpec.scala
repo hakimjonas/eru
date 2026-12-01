@@ -106,22 +106,25 @@ final class RetryPolicyPropertySpec extends munit.ScalaCheckSuite {
     * Property test that verifies untyped exceptions bypass retry logic and are propagated
     * immediately without retry attempts.
     */
-  property("Defects (Throwable) are not retried") {
+  property("defects are not retried") {
     forAll(nonNegativeSmall) { (maxRetries) =>
       var attempts = 0
       val boom = new RuntimeException("boom")
       val eff: Eru[Any, Int] =
         Eru.effect {
           attempts += 1
-          throw boom
+          ()
+        }.flatMap(_ => Eru.defect[Int](boom))
+
+      val thrown: Option[RuntimeException] =
+        try {
+          eff.retryN(maxRetries).unsafeRunSync()
+          None
+        } catch {
+          case t: RuntimeException => Some(t)
         }
 
-      val exit = eff.retryN(maxRetries).runExit()
-
-      (attempts == 1) && (exit match {
-        case Exit.Die(t) => t.getClass == boom.getClass && t.getMessage == boom.getMessage
-        case _ => false
-      })
+      (attempts == 1) && thrown.exists(t => (t.getClass == boom.getClass) && (t.getMessage == boom.getMessage))
     }
   }
 }

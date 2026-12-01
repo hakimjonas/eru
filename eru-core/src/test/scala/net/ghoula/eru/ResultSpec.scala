@@ -264,11 +264,11 @@ class ResultSpec extends munit.FunSuite {
     assertEquals(exit, Exit.Success("value"))
   }
 
-  test("Result.toExit converts Throwable Failure to Exit.Die") {
+  test("Result.toExit keeps a Throwable Failure as Exit.Failure") {
     val throwable = new RuntimeException("runtime error")
     val result = Result.Failure(throwable)
     val exit = Result.toExit(result)
-    assertEquals(exit, Exit.Die(throwable))
+    assertEquals(exit, Exit.Failure(throwable))
   }
 
   test("Result.toExit converts typed Failure to Exit.Failure") {
@@ -288,7 +288,7 @@ class ResultSpec extends munit.FunSuite {
     val successExit = Result.toExit(success)
 
     assertEquals(typedExit, Exit.Failure("business error"))
-    assertEquals(throwableExit, Exit.Die(exception))
+    assertEquals(throwableExit, Exit.Failure(exception))
     assertEquals(successExit, Exit.Success(42))
   }
 
@@ -318,10 +318,10 @@ class ResultSpec extends munit.FunSuite {
     assertEquals(exit, Exit.Failure("error"))
   }
 
-  test("Result extension method toExit converts Throwable Failure to Exit.Die") {
+  test("Result extension method toExit keeps a Throwable Failure as Exit.Failure") {
     val throwable = new RuntimeException("boom")
     val result = Result.fail(throwable)
     val exit = result.toExit
-    assertEquals(exit, Exit.Die(throwable))
+    assertEquals(exit, Exit.Failure(throwable))
   }
 }

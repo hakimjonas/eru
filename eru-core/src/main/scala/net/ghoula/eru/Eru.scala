@@ -37,6 +37,11 @@ enum Eru[+E, +A] {
   /** Represents a pure, failing computation containing an error of type `E`. */
   private case Fail(error: E) extends Eru[E, Nothing]
 
+  /** Represents a defect: a `Throwable` that bypasses the typed error channel and is rethrown at
+    * the run boundary.
+    */
+  private case Defect[A](throwable: Throwable) extends Eru[Nothing, A]
+
   /** Represents a synchronous, side-effecting computation suspended in a thunk. */
   private case Effect(thunk: () => Either[Throwable, A]) extends Eru[Throwable, A]
 
@@ -186,7 +191,7 @@ enum Eru[+E, +A] {
   }
 
   /** Transforms the error value of this `Eru` using a pure function. If this `Eru` is a success,
-    * this operation has no effect.
+    * this operation has no effect. A defect is not transformed.
     *
     * @param f
     *   the function to apply to the error value.
@@ -212,7 +217,8 @@ enum Eru[+E, +A] {
     */
   @inline final def zip[E2, B](that: Eru[E2, B]): Eru[E | E2, (A, B)] = Zip(this, that)
 
-  /** Provides a fallback computation to run if this one fails, regardless of the error.
+  /** Provides a fallback computation to run if this one fails, regardless of the error. A defect is
+    * not recovered.
     *
     * @param that
     *   the fallback computation to use if this one fails (by-name for laziness).
@@ -222,7 +228,8 @@ enum Eru[+E, +A] {
   @inline final def orElse[E2, A1 >: A](that: => Eru[E2, A1]): Eru[E | E2, A1] =
     recoverWith { case _ => that }
 
-  /** Recovers from specific errors by transforming an error into a success value.
+  /** Recovers from specific errors by transforming an error into a success value. A defect is not
+    * recovered.
     *
     * @param pf
     *   the partial function to apply to a potential error for recovery.
@@ -232,7 +239,8 @@ enum Eru[+E, +A] {
   @inline final def recover[A1 >: A](pf: PartialFunction[E, A1]): Eru[E, A1] =
     recoverWith(pf.andThen(Eru.succeed))
 
-  /** Recovers from specific errors by providing an alternative computation.
+  /** Recovers from specific errors by providing an alternative computation. A defect is not
+    * recovered.
     *
     * @param pf
     *   the partial function to apply to a potential error to generate a new computation.
@@ -245,7 +253,8 @@ enum Eru[+E, +A] {
 
   /** Interprets this computation into a `Result[E, A]` value without throwing, preserving laziness.
     *
-    * The returned program never fails at the type level.
+    * The returned program never fails at the type level. A defect is not caught: it bypasses the
+    * `Result` and continues to the run boundary.
     *
     * @return
     *   an `Eru[Nothing, Result[E, A]]` that yields `Success(a)` or `Failure(e)` when run.
@@ -297,8 +306,8 @@ enum Eru[+E, +A] {
       case Result.Failure(error) => onError(error).flatMap(_ => Eru.fail(error))
     }
 
-  /** Ensures that the provided finalizer runs after this computation, regardless of success or
-    * failure.
+  /** Ensures that the provided finalizer runs after this computation, regardless of success,
+    * failure, or defect.
     *
     * The finalizer is evaluated lazily and will be executed exactly once when the returned program
     * is run.
@@ -314,7 +323,8 @@ enum Eru[+E, +A] {
   /** Runs the provided `use` function with the acquired resource and releases it with `release`
     * afterward.
     *
-    * The release action is guaranteed to run after `use`, whether `use` succeeds or fails.
+    * The release action is guaranteed to run after `use`, whether `use` succeeds, fails, or
+    * defects.
     *
     * @param release
     *   the release action for the acquired resource
@@ -342,9 +352,9 @@ enum Eru[+E, +A] {
     * exceptions. It should only be used at the edge of your program or in testing scenarios.
     *
     * Failure semantics:
-    *   - If the computation fails with a `Throwable`, that throwable is rethrown as-is.
-    *   - If the computation fails with a non-`Throwable` typed error `E`, it is wrapped in an
-    *     `EruException[E]`.
+    *   - A defect is rethrown as-is, after finalizers run.
+    *   - A typed failure that is a `Throwable` is rethrown as-is.
+    *   - A non-`Throwable` typed error `E` is wrapped in an `EruException[E]`.
     *
     * @return
     *   the result of executing this computation.
@@ -379,6 +389,8 @@ object Eru {
     case Succeed(_) | Fail(_) => true
     case _ => false
   }
+
+  private[eru] def isFatal(t: Throwable): Boolean = !NonFatal(t)
 
   /** GADT representing a stack of continuations in a flatMap chain.
     *
@@ -470,11 +482,28 @@ object Eru {
     */
   @inline def fail[E](error: E): Eru[E, Nothing] = Fail(error)
 
+  /** Creates an `Eru[Nothing, A]` that terminates with a defect.
+    *
+    * A defect is not a typed failure: `attempt`, `mapError`, and `recover` do not observe it.
+    * Finalizers registered with `ensure` and `bracket` still run, and the throwable is rethrown at
+    * the run boundary.
+    *
+    * @param throwable
+    *   the throwable to raise as a defect
+    * @tparam A
+    *   the success type, which is never produced
+    * @return
+    *   an effect that terminates with the defect
+    */
+  def defect[A](throwable: Throwable): Eru[Nothing, A] = Defect(throwable)
+
   /** Creates an `Eru[Throwable, A]` that represents a synchronous, side-effecting computation. The
     * computation is suspended lazily and will not be executed until `unsafeRunSync` is called. Any
-    * `NonFatal` exception thrown during evaluation will be caught and returned as a failure.
+    * `NonFatal` exception thrown during evaluation is caught and becomes a typed failure in the
+    * `Throwable` error channel.
     *
-    * Fatal errors (e.g., `VirtualMachineError`) are not caught and will escape.
+    * Fatal errors (e.g., `VirtualMachineError`) are not caught and become defects: finalizers run,
+    * but `attempt`, `mapError`, and `recover` do not observe them.
     *
     * @param computation
     *   the computation to suspend (by-name).
@@ -597,7 +626,7 @@ object Eru {
     *
     * This method provides a convenient way to convert Exit outcomes back into Eru computations,
     * enabling composition and recovery patterns when working with fiber results. It handles most
-    * Exit cases: Success becomes succeed, Failure becomes fail, and Die re-throws the exception.
+    * Exit cases: Success becomes succeed, Failure becomes fail, and Die becomes a defect.
     *
     * '''Mathematical Correctness:''' Interruptions cannot be converted to the error channel as they
     * represent control flow operations that should be handled through native interpreter
@@ -635,7 +664,7 @@ object Eru {
   def fromExit[E, A](exit: Exit[E, A]): Eru[E | Throwable, A] = exit match {
     case Exit.Success(value) => Eru.succeed(value)
     case Exit.Failure(error) => Eru.fail(error)
-    case Exit.Die(throwable) => Eru.effect(throw throwable)
+    case Exit.Die(throwable) => Eru.defect(throwable)
     case Exit.Interrupt(fiberId, cause) =>
       Eru.effect(
         throw new IllegalArgumentException(
@@ -662,7 +691,7 @@ object Eru {
     exit match {
       case Exit.Success(value) => Eru.succeed(value)
       case Exit.Failure(error) => Eru.fail(error)
-      case Exit.Die(throwable) => Eru.effect(throw throwable)
+      case Exit.Die(throwable) => Eru.defect(throwable)
       case Exit.Interrupt(_, _) => Eru.succeed(interruptedValue)
     }
 
@@ -1262,20 +1291,6 @@ object Eru {
   /** The private, cast-free, and stack-safe interpreter for the Eru data type. */
   private object interpreter {
 
-    /** Helper method for consistent error handling in both runSync variants.
-      *
-      * This consolidates the common pattern of handling Either[E, A] results by throwing
-      * appropriate exceptions, avoiding code duplication between runSync and runSyncWithObserver.
-      */
-    @inline private def handleRunResult[E, A](either: Either[E, A]): A = either match {
-      case Left(error) =>
-        error match {
-          case t: Throwable => throw t
-          case e => throw EruException(e)
-        }
-      case Right(value) => value
-    }
-
     /** Executes an Eru computation and captures both its result and accumulated finalizers.
       *
       * This method provides the implementation for the public API that runtime backends use to
@@ -1290,11 +1305,7 @@ object Eru {
       val fibers = newFiberSet
       try {
         val ir = runFiberSafe(EvalState.Eval(computation, Continuation.End()), Nil, Hooks.Noop, None, fibers)
-        val exit = ir.exit match {
-          case Exit.Failure(t: Throwable) => Exit.Die(t)
-          case other => other
-        }
-        (exit, fibers.drainFinalizers(ir.finalizers))
+        (ir.exit, fibers.drainFinalizers(ir.finalizers))
       } catch {
         case interrupted: InterruptedWithFinalizers =>
           (Exit.Interrupt(interrupted.fiberId, interrupted.cause), fibers.drainFinalizers(interrupted.finalizers))
@@ -1306,6 +1317,8 @@ object Eru {
     }
 
     private type Finalizer = () => Eru[Nothing, Unit]
+
+    private final class DefectSignal(val throwable: Throwable) extends scala.util.control.ControlThrowable
 
     private trait Hooks {
       def onStep(label: => String): Unit
@@ -1337,6 +1350,11 @@ object Eru {
         error: E0,
         cont: Continuation[E0, Mid, Out0]
       ) extends EvalState[E0, Out0]
+
+      case ApplyDefect[E0, Mid, Out0](
+        throwable: Throwable,
+        cont: Continuation[E0, Mid, Out0]
+      ) extends EvalState[E0, Out0]
     }
 
     /** Sub-evaluate an Eru to completion with End() continuation. */
@@ -1346,15 +1364,52 @@ object Eru {
       hooks: Hooks,
       currentFiberId: Option[FiberId],
       outstandingFibers: FiberSet
-    ): (Either[E, A], List[Finalizer]) = {
+    ): (Exit[E, A], List[Finalizer]) = {
       val ir = runFiberSafe(EvalState.Eval(eru, Continuation.End()), fins, hooks, currentFiberId, outstandingFibers)
-      val either = ir.exit match {
-        case Exit.Success(value) => Right(value)
-        case Exit.Failure(error) => Left(error)
+      val exit = ir.exit match {
         case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, ir.finalizers)
-        case Exit.Die(_) => throw new AssertionError("unreachable: Die not produced internally")
+        case other => other
       }
-      (either, ir.finalizers)
+      (exit, ir.finalizers)
+    }
+
+    /** Captures a throwable from a user function as a defect, preserving interruption. */
+    private inline def captureDefect[A](
+      inline thunk: A,
+      currentFiberId: Option[FiberId],
+      fins: List[Finalizer]
+    ): A =
+      try thunk
+      catch {
+        case interrupted: InterruptedWithFinalizers => throw interrupted
+        case _: InterruptedException =>
+          val fiberId = currentFiberId.getOrElse(FiberId.fresh())
+          throw new InterruptedWithFinalizers(fiberId, InterruptCause.Cancelled(), fins)
+        case signal: DefectSignal => throw signal
+        case t: Throwable => throw new DefectSignal(t)
+      }
+
+    private def stateFromExit[E, A, Out](
+      exit: Exit[E, A],
+      cont: Continuation[E, A, Out],
+      fins: List[Finalizer]
+    ): (EvalState[E, Out], List[Finalizer]) =
+      exit match {
+        case Exit.Success(value) => (EvalState.ApplySuccess(value, cont), fins)
+        case Exit.Failure(error) => (EvalState.ApplyFailure(error, cont), fins)
+        case Exit.Die(t) => (EvalState.ApplyDefect(t, cont), fins)
+        case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, fins)
+      }
+
+    private def reportDefectOnTimerThread(t: Throwable): Unit = {
+      val thread = Thread.currentThread()
+      if (isFatal(t)) throw t
+      else
+        Option(Thread.getDefaultUncaughtExceptionHandler)
+          .orElse(Option(thread.getUncaughtExceptionHandler)) match {
+          case Some(handler) => handler.uncaughtException(thread, t)
+          case None => throw t
+        }
     }
 
     /** Sub-evaluate source inside an Ensure node, handling InterruptedWithFinalizers. */
@@ -1365,10 +1420,10 @@ object Eru {
       hooks: Hooks,
       currentFiberId: Option[FiberId],
       outstandingFibers: FiberSet
-    ): (Either[E, A], List[Finalizer]) = {
+    ): (Exit[E, A], List[Finalizer]) = {
       try {
-        val (result, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
-        (result, fin :: sourceFins)
+        val (exit, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
+        (exit, fin :: sourceFins)
       } catch {
         case interrupted: InterruptedWithFinalizers =>
           throw new InterruptedWithFinalizers(
@@ -1376,23 +1431,6 @@ object Eru {
             interrupted.cause,
             fin :: interrupted.finalizers
           )
-      }
-    }
-
-    /** Evaluate an interruptible blocking thunk, converting InterruptedException to fiber
-      * interruption.
-      */
-    private def evalInterruptible[A](
-      thunk: () => A,
-      currentFiberId: Option[FiberId],
-      fins: List[Finalizer]
-    ): A = {
-      try {
-        thunk()
-      } catch {
-        case _: InterruptedException =>
-          val fiberId = currentFiberId.getOrElse(FiberId.fresh())
-          throw new InterruptedWithFinalizers(fiberId, InterruptCause.Cancelled(), fins)
       }
     }
 
@@ -1405,20 +1443,26 @@ object Eru {
       hooks: Hooks,
       currentFiberId: Option[FiberId],
       outstandingFibers: FiberSet
-    ): (Either[E, A], List[Finalizer]) = {
+    ): (Exit[E, A], List[Finalizer]) = {
       val cbBox = new java.util.concurrent.atomic.AtomicReference[Option[Either[E, A]]](None)
       val cb: Either[E, A] => Unit = ea => cbBox.set(Some(ea))
-      val (_, fsAfterReg) = evalSub(register(cb), fins, hooks, currentFiberId, outstandingFibers)
-      pollOrWait(cbBox, fsAfterReg)
+      val (registerExit, fsAfterReg) = evalSub(register(cb), fins, hooks, currentFiberId, outstandingFibers)
+      registerExit match {
+        case Exit.Success(_) => pollOrWait(cbBox, fsAfterReg)
+        case Exit.Failure(error) => (Exit.Failure(error), fsAfterReg)
+        case Exit.Die(t) => (Exit.Die(t), fsAfterReg)
+        case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, fsAfterReg)
+      }
     }
 
     /** Poll cbBox; if result ready return it, else spin-wait (async scheduler) or throw (sync). */
     private def pollOrWait[E, A](
       cbBox: java.util.concurrent.atomic.AtomicReference[Option[Either[E, A]]],
       fsAfterReg: List[Finalizer]
-    ): (Either[E, A], List[Finalizer]) = {
+    ): (Exit[E, A], List[Finalizer]) = {
       cbBox.get match {
-        case Some(result) => (result, fsAfterReg)
+        case Some(Right(value)) => (Exit.Success(value), fsAfterReg)
+        case Some(Left(error)) => (Exit.Failure(error), fsAfterReg)
         case None =>
           val ex = new IllegalStateException(
             "Eru.suspend: asynchronous registration is not supported in the synchronous kernel; the register function must invoke the callback synchronously."
@@ -1457,54 +1501,83 @@ object Eru {
     private def runFast[E, A](
       eru: Eru[E, A],
       fins: List[Finalizer]
-    ): (Either[E, A], List[Finalizer]) = {
+    ): (Exit[E, A], List[Finalizer]) = {
       if (fins.nonEmpty) {
         throw new FastPathUnsupported()
       }
 
       eru match {
-        case Succeed(value) => (Right(value), fins)
+        case Succeed(value) => (Exit.Success(value), fins)
 
-        case Fail(error) => (Left(error), fins)
+        case Fail(error) => (Exit.Failure(error), fins)
 
-        case Effect(thunk) => (thunk(), fins)
+        case Effect(thunk) =>
+          val exit: Exit[E, A] =
+            try {
+              thunk() match {
+                case Right(value) => Exit.Success(value)
+                case Left(error) => Exit.Failure(error)
+              }
+            } catch {
+              case t: InterruptedException => throw t
+              case t: Throwable => Exit.Die(t)
+            }
+          (exit, fins)
 
-        case EffectTotal(thunk) => (Right(thunk()), fins)
+        case EffectTotal(thunk) =>
+          val exit: Exit[E, A] =
+            try Exit.Success(thunk())
+            catch {
+              case t: InterruptedException => throw t
+              case t: Throwable => Exit.Die(t)
+            }
+          (exit, fins)
 
         case MapChain(source, f) =>
-          try {
-            val (sourceResult, sourceFins) = runFast(source, fins)
-            sourceResult match {
-              case Right(value) => (Right(f(value)), sourceFins)
-              case Left(error) => (Left(error), sourceFins)
-            }
-          } catch {
-            case _: FastPathUnsupported =>
-              throw new FastPathUnsupported()
+          val (sourceExit, sourceFins) = runFast(source, fins)
+          sourceExit match {
+            case Exit.Success(value) =>
+              val mapped =
+                try Right(f(value))
+                catch {
+                  case t: InterruptedException => throw t
+                  case t: Throwable => Left(t)
+                }
+              mapped match {
+                case Right(result) => (Exit.Success(result), sourceFins)
+                case Left(t) => (Exit.Die(t), sourceFins)
+              }
+            case Exit.Failure(error) => (Exit.Failure(error), sourceFins)
+            case Exit.Die(t) => (Exit.Die(t), sourceFins)
+            case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, sourceFins)
           }
 
         case MapError(source, f) =>
-          try {
-            val (sourceResult, sourceFins) = runFast(source, fins)
-            sourceResult match {
-              case Right(value) => (Right(value), sourceFins)
-              case Left(error) => (Left(f(error)), sourceFins)
-            }
-          } catch {
-            case _: FastPathUnsupported =>
-              throw new FastPathUnsupported()
+          val (sourceExit, sourceFins) = runFast(source, fins)
+          sourceExit match {
+            case Exit.Success(value) => (Exit.Success(value), sourceFins)
+            case Exit.Failure(error) =>
+              val mapped =
+                try Right(f(error))
+                catch {
+                  case t: InterruptedException => throw t
+                  case t: Throwable => Left(t)
+                }
+              mapped match {
+                case Right(result) => (Exit.Failure(result), sourceFins)
+                case Left(t) => (Exit.Die(t), sourceFins)
+              }
+            case Exit.Die(t) => (Exit.Die(t), sourceFins)
+            case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, sourceFins)
           }
 
         case Attempt(source) =>
-          try {
-            val (sourceResult, sourceFins) = runFast(source, fins)
-            sourceResult match {
-              case Left(e) => (Right(Result.Failure(e)), sourceFins)
-              case Right(a) => (Right(Result.Success(a)), sourceFins)
-            }
-          } catch {
-            case _: FastPathUnsupported =>
-              throw new FastPathUnsupported()
+          val (sourceExit, sourceFins) = runFast(source, fins)
+          sourceExit match {
+            case Exit.Success(value) => (Exit.Success(Result.Success(value)), sourceFins)
+            case Exit.Failure(error) => (Exit.Success(Result.Failure(error)), sourceFins)
+            case Exit.Die(t) => (Exit.Die(t), sourceFins)
+            case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, sourceFins)
           }
 
         case _ =>
@@ -1527,69 +1600,104 @@ object Eru {
       outstandingFibers: FiberSet
     ): (EvalState[E, Out], List[Finalizer]) =
       eru match {
+        case Defect(throwable) =>
+          (EvalState.ApplyDefect(throwable, cont), fins)
+
         case Debug(source, label) =>
-          hooks.onStep(label())
-          (EvalState.Eval(source, cont), fins)
+          val nextState: EvalState[E, Out] =
+            try {
+              captureDefect(hooks.onStep(label()), currentFiberId, fins)
+              EvalState.Eval(source, cont)
+            } catch {
+              case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, cont)
+            }
+          (nextState, fins)
 
         case MapChain(source, f) =>
-          val (sourceResult, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
-          sourceResult match {
-            case Right(value) => (EvalState.ApplySuccess(f(value), cont), sourceFins)
-            case Left(error) => (EvalState.ApplyFailure(error, cont), sourceFins)
+          val (sourceExit, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
+          sourceExit match {
+            case Exit.Success(value) =>
+              val nextState: EvalState[E, Out] =
+                try EvalState.ApplySuccess(captureDefect(f(value), currentFiberId, sourceFins), cont)
+                catch {
+                  case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, cont)
+                }
+              (nextState, sourceFins)
+            case Exit.Failure(error) => (EvalState.ApplyFailure(error, cont), sourceFins)
+            case Exit.Die(t) => (EvalState.ApplyDefect(t, cont), sourceFins)
+            case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, sourceFins)
           }
 
         case RecoverWith(source, pf) =>
-          val (sourceResult, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
-          sourceResult match {
-            case Right(value) =>
+          val (sourceExit, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
+          sourceExit match {
+            case Exit.Success(value) =>
               (EvalState.ApplySuccess(value, cont), sourceFins)
-            case Left(error) =>
-              if (pf.isDefinedAt(error))
-                (EvalState.Eval(pf(error), cont), sourceFins)
-              else
-                (EvalState.ApplyFailure(error, cont), sourceFins)
+            case Exit.Failure(error) =>
+              val nextState: EvalState[E, Out] =
+                try {
+                  if (captureDefect(pf.isDefinedAt(error), currentFiberId, sourceFins))
+                    EvalState.Eval(captureDefect(pf(error), currentFiberId, sourceFins), cont)
+                  else
+                    EvalState.ApplyFailure(error, cont)
+                } catch {
+                  case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, cont)
+                }
+              (nextState, sourceFins)
+            case Exit.Die(t) => (EvalState.ApplyDefect(t, cont), sourceFins)
+            case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, sourceFins)
           }
 
         case MapError(source, f) =>
-          val (sourceResult, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
-          sourceResult match {
-            case Right(value) => (EvalState.ApplySuccess(value, cont), sourceFins)
-            case Left(error) => (EvalState.ApplyFailure(f(error), cont), sourceFins)
+          val (sourceExit, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
+          sourceExit match {
+            case Exit.Success(value) => (EvalState.ApplySuccess(value, cont), sourceFins)
+            case Exit.Failure(error) =>
+              val nextState: EvalState[E, Out] =
+                try EvalState.ApplyFailure(captureDefect(f(error), currentFiberId, sourceFins), cont)
+                catch {
+                  case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, cont)
+                }
+              (nextState, sourceFins)
+            case Exit.Die(t) => (EvalState.ApplyDefect(t, cont), sourceFins)
+            case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, sourceFins)
           }
 
         case Zip(left, right) =>
-          val (leftResult, leftFins) = evalSub(left, fins, hooks, currentFiberId, outstandingFibers)
-          leftResult match {
-            case Right(a) =>
-              val (rightResult, rightFins) = evalSub(right, leftFins, hooks, currentFiberId, outstandingFibers)
-              rightResult match {
-                case Right(b) => (EvalState.ApplySuccess((a, b), cont), rightFins)
-                case Left(e) => (EvalState.ApplyFailure(e, cont), rightFins)
+          val (leftExit, leftFins) = evalSub(left, fins, hooks, currentFiberId, outstandingFibers)
+          leftExit match {
+            case Exit.Success(a) =>
+              val (rightExit, rightFins) = evalSub(right, leftFins, hooks, currentFiberId, outstandingFibers)
+              rightExit match {
+                case Exit.Success(b) => (EvalState.ApplySuccess((a, b), cont), rightFins)
+                case Exit.Failure(error) => (EvalState.ApplyFailure(error, cont), rightFins)
+                case Exit.Die(t) => (EvalState.ApplyDefect(t, cont), rightFins)
+                case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, rightFins)
               }
-            case Left(e) =>
-              (EvalState.ApplyFailure(e, cont), leftFins)
+            case Exit.Failure(error) =>
+              (EvalState.ApplyFailure(error, cont), leftFins)
+            case Exit.Die(t) =>
+              (EvalState.ApplyDefect(t, cont), leftFins)
+            case Exit.Interrupt(fid, cause) =>
+              throw new InterruptedWithFinalizers(fid, cause, leftFins)
           }
 
         case Attempt(source) =>
-          val (sourceResult, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
-          sourceResult match {
-            case Right(a) => (EvalState.ApplySuccess(Result.Success(a), cont), sourceFins)
-            case Left(e) => (EvalState.ApplySuccess(Result.Failure(e), cont), sourceFins)
+          val (sourceExit, sourceFins) = evalSub(source, fins, hooks, currentFiberId, outstandingFibers)
+          sourceExit match {
+            case Exit.Success(a) => (EvalState.ApplySuccess(Result.Success(a), cont), sourceFins)
+            case Exit.Failure(e) => (EvalState.ApplySuccess(Result.Failure(e), cont), sourceFins)
+            case Exit.Die(t) => (EvalState.ApplyDefect(t, cont), sourceFins)
+            case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, sourceFins)
           }
 
         case Ensure(source, fin) =>
-          val (result, sourceFins) = evalWithEnsure(source, fin, fins, hooks, currentFiberId, outstandingFibers)
-          result match {
-            case Right(value) => (EvalState.ApplySuccess(value, cont), sourceFins)
-            case Left(error) => (EvalState.ApplyFailure(error, cont), sourceFins)
-          }
+          val (exit, sourceFins) = evalWithEnsure(source, fin, fins, hooks, currentFiberId, outstandingFibers)
+          stateFromExit(exit, cont, sourceFins)
 
         case Suspend(register) =>
-          val (result, fsSuspend) = evalSuspend(register, fins, hooks, currentFiberId, outstandingFibers)
-          result match {
-            case Right(value) => (EvalState.ApplySuccess(value, cont), fsSuspend)
-            case Left(error) => (EvalState.ApplyFailure(error, cont), fsSuspend)
-          }
+          val (exit, fsSuspend) = evalSuspend(register, fins, hooks, currentFiberId, outstandingFibers)
+          stateFromExit(exit, cont, fsSuspend)
 
         case Fork(computation) =>
           val childFiberId = FiberId.fresh()
@@ -1598,17 +1706,13 @@ object Eru {
               obs.observer.onEvent(EruEvent.FiberStarted(childFiberId))
             case _ =>
           }
-          val (childResult, childFinalizers) = evalSub(
+          val (childExit, childFinalizers) = evalSub(
             computation,
             Nil,
             hooks,
             Some(childFiberId),
             newFiberSet
           )
-          val childExit = childResult match {
-            case Right(value) => Exit.Success(value)
-            case Left(error) => Exit.Failure(error)
-          }
           hooks match {
             case obs: Hooks.ObserverHooks =>
               obs.observer.onEvent(EruEvent.FiberCompleted(childFiberId, childExit))
@@ -1624,27 +1728,41 @@ object Eru {
           (EvalState.ApplySuccess(fiber.exit, cont), fins)
 
         case InterruptibleBlocking(thunk) =>
-          val value = evalInterruptible(thunk, currentFiberId, fins)
-          (EvalState.ApplySuccess(value, cont), fins)
+          val nextState: EvalState[E, Out] =
+            try EvalState.ApplySuccess(captureDefect(thunk(), currentFiberId, fins), cont)
+            catch {
+              case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, cont)
+            }
+          (nextState, fins)
 
         case At(epochMillis, computation) =>
           TimerService.get match {
             case Some(timer) =>
               val task: Runnable = () => {
                 try {
-                  val (_, finalizers) = Eru.executeWithFinalizers(computation())
-                  finalizers.foreach(f =>
-                    try f().unsafeRunSync()
-                    catch { case _: Exception => () }
-                  )
-                } catch { case _: Throwable => () }
+                  val (exit, finalizers) = Eru.executeWithFinalizers(computation())
+                  Eru.Internals.mergeFinalizerDefect(exit, drainFinalizers(finalizers)) match {
+                    case Exit.Die(t) => reportDefectOnTimerThread(t)
+                    case _ => ()
+                  }
+                } catch {
+                  case t: Throwable => reportDefectOnTimerThread(t)
+                }
               }
               val now = System.currentTimeMillis()
               val _ = timer.schedule(if epochMillis <= now then now else epochMillis, task)
               (EvalState.ApplySuccess((), cont), fins)
             case None =>
               val childId = FiberId.fresh()
-              evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+              try {
+                val (childExit, childFins) = evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+                Eru.Internals.mergeFinalizerDefect(childExit, drainFinalizers(childFins)) match {
+                  case Exit.Die(t) => reportDefectOnTimerThread(t)
+                  case _ => ()
+                }
+              } catch {
+                case t: Throwable => reportDefectOnTimerThread(t)
+              }
               (EvalState.ApplySuccess((), cont), fins)
           }
 
@@ -1653,18 +1771,28 @@ object Eru {
             case Some(timer) =>
               val task: Runnable = () => {
                 try {
-                  val (_, finalizers) = Eru.executeWithFinalizers(computation())
-                  finalizers.foreach(f =>
-                    try f().unsafeRunSync()
-                    catch { case _: Exception => () }
-                  )
-                } catch { case _: Throwable => () }
+                  val (exit, finalizers) = Eru.executeWithFinalizers(computation())
+                  Eru.Internals.mergeFinalizerDefect(exit, drainFinalizers(finalizers)) match {
+                    case Exit.Die(t) => reportDefectOnTimerThread(t)
+                    case _ => ()
+                  }
+                } catch {
+                  case t: Throwable => reportDefectOnTimerThread(t)
+                }
               }
               val _ = timer.scheduleAfter(delayMillis, task)
               (EvalState.ApplySuccess((), cont), fins)
             case None =>
               val childId = FiberId.fresh()
-              evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+              try {
+                val (childExit, childFins) = evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+                Eru.Internals.mergeFinalizerDefect(childExit, drainFinalizers(childFins)) match {
+                  case Exit.Die(t) => reportDefectOnTimerThread(t)
+                  case _ => ()
+                }
+              } catch {
+                case t: Throwable => reportDefectOnTimerThread(t)
+              }
               (EvalState.ApplySuccess((), cont), fins)
           }
 
@@ -1703,33 +1831,24 @@ object Eru {
               runFiberSafe(EvalState.ApplyFailure(error, cont), fins, hooks, currentFiberId, outstandingFibers)
 
             case Effect(thunk) =>
-              val result =
-                try thunk()
-                catch
-                  case _: InterruptedException =>
-                    throw new InterruptedWithFinalizers(
-                      currentFiberId.getOrElse(FiberId.fresh()),
-                      InterruptCause.Cancelled(),
-                      fins
-                    )
-              result match {
-                case Right(value) =>
-                  runFiberSafe(EvalState.ApplySuccess(value, cont), fins, hooks, currentFiberId, outstandingFibers)
-                case Left(error) =>
-                  runFiberSafe(EvalState.ApplyFailure(error, cont), fins, hooks, currentFiberId, outstandingFibers)
-              }
+              val nextState: EvalState[E, A] =
+                try
+                  captureDefect(thunk(), currentFiberId, fins) match {
+                    case Right(value) => EvalState.ApplySuccess(value, cont)
+                    case Left(error) => EvalState.ApplyFailure(error, cont)
+                  }
+                catch {
+                  case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, cont)
+                }
+              runFiberSafe(nextState, fins, hooks, currentFiberId, outstandingFibers)
 
             case EffectTotal(thunk) =>
-              val value =
-                try thunk()
-                catch
-                  case _: InterruptedException =>
-                    throw new InterruptedWithFinalizers(
-                      currentFiberId.getOrElse(FiberId.fresh()),
-                      InterruptCause.Cancelled(),
-                      fins
-                    )
-              runFiberSafe(EvalState.ApplySuccess(value, cont), fins, hooks, currentFiberId, outstandingFibers)
+              val nextState: EvalState[E, A] =
+                try EvalState.ApplySuccess(captureDefect(thunk(), currentFiberId, fins), cont)
+                catch {
+                  case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, cont)
+                }
+              runFiberSafe(nextState, fins, hooks, currentFiberId, outstandingFibers)
 
             case Chain(source, chainCont) =>
               chainCont match {
@@ -1762,18 +1881,20 @@ object Eru {
               InterpreterResult(Exit.Success(value), fins)
 
             case Continuation.Step(f, next) =>
-              next match {
-                case _: Continuation.End[?] =>
-                  runFiberSafe(
-                    EvalState.Eval(f(value), Continuation.End()),
-                    fins,
-                    hooks,
-                    currentFiberId,
-                    outstandingFibers
-                  )
-                case _ =>
-                  runFiberSafe(EvalState.Eval(f(value), next), fins, hooks, currentFiberId, outstandingFibers)
-              }
+              val nextState: EvalState[E, A] =
+                next match {
+                  case _: Continuation.End[?] =>
+                    try EvalState.Eval(captureDefect(f(value), currentFiberId, fins), Continuation.End())
+                    catch {
+                      case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, next)
+                    }
+                  case _ =>
+                    try EvalState.Eval(captureDefect(f(value), currentFiberId, fins), next)
+                    catch {
+                      case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, next)
+                    }
+                }
+              runFiberSafe(nextState, fins, hooks, currentFiberId, outstandingFibers)
 
             case Continuation.Compose(first, g) =>
               runFiberSafe(
@@ -1790,18 +1911,24 @@ object Eru {
                   runFiberSafe(EvalState.ApplySuccess(value, second), fins, hooks, currentFiberId, outstandingFibers)
 
                 case Continuation.Step(f, next) =>
-                  next match {
-                    case _: Continuation.End[?] =>
-                      runFiberSafe(EvalState.Eval(f(value), second), fins, hooks, currentFiberId, outstandingFibers)
-                    case _ =>
-                      runFiberSafe(
-                        EvalState.Eval(f(value), Continuation.ComposeK(next, second)),
-                        fins,
-                        hooks,
-                        currentFiberId,
-                        outstandingFibers
-                      )
-                  }
+                  val stepState: EvalState[E, A] =
+                    next match {
+                      case _: Continuation.End[?] =>
+                        try EvalState.Eval(captureDefect(f(value), currentFiberId, fins), second)
+                        catch {
+                          case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, second)
+                        }
+                      case _ =>
+                        try
+                          EvalState.Eval(
+                            captureDefect(f(value), currentFiberId, fins),
+                            Continuation.ComposeK(next, second)
+                          )
+                        catch {
+                          case signal: DefectSignal => EvalState.ApplyDefect(signal.throwable, second)
+                        }
+                    }
+                  runFiberSafe(stepState, fins, hooks, currentFiberId, outstandingFibers)
 
                 case Continuation.Compose(inner, g) =>
                   runFiberSafe(
@@ -1824,73 +1951,131 @@ object Eru {
           }
 
         case EvalState.ApplyFailure(error, cont) =>
-          cont match {
-            case _: Continuation.End[?] =>
-              InterpreterResult(Exit.Failure(error), fins)
+          stepApplyFailure(error, cont, fins)
 
-            case Continuation.Step(_, next) =>
-              runFiberSafe(EvalState.ApplyFailure(error, next), fins, hooks, currentFiberId, outstandingFibers)
-
-            case Continuation.Compose(first, g) =>
-              runFiberSafe(
-                EvalState.ApplyFailure(error, Continuation.ComposeK(first, Continuation.Step(g, Continuation.End()))),
-                fins,
-                hooks,
-                currentFiberId,
-                outstandingFibers
-              )
-
-            case Continuation.ComposeK(first, second) =>
-              first match {
-                case _: Continuation.End[?] =>
-                  runFiberSafe(EvalState.ApplyFailure(error, second), fins, hooks, currentFiberId, outstandingFibers)
-
-                case Continuation.Step(_, _) =>
-                  runFiberSafe(EvalState.ApplyFailure(error, second), fins, hooks, currentFiberId, outstandingFibers)
-
-                case Continuation.Compose(inner, g) =>
-                  runFiberSafe(
-                    EvalState.ApplyFailure(error, Continuation.ComposeK(inner, Continuation.Step(g, second))),
-                    fins,
-                    hooks,
-                    currentFiberId,
-                    outstandingFibers
-                  )
-
-                case Continuation.ComposeK(f1, f2) =>
-                  runFiberSafe(
-                    EvalState.ApplyFailure(error, Continuation.ComposeK(f1, Continuation.ComposeK(f2, second))),
-                    fins,
-                    hooks,
-                    currentFiberId,
-                    outstandingFibers
-                  )
-              }
-          }
+        case EvalState.ApplyDefect(t, cont) =>
+          stepApplyDefect(t, cont, fins)
       }
     }
+
+    @tailrec
+    private def stepApplyDefect[E, A](
+      t: Throwable,
+      cont: Continuation[E, ?, A],
+      fins: List[Finalizer]
+    ): InterpreterResult[E, A] =
+      cont match {
+        case _: Continuation.End[?] =>
+          InterpreterResult(Exit.Die(t), fins)
+
+        case Continuation.Step(_, next) =>
+          stepApplyDefect(t, next, fins)
+
+        case Continuation.Compose(first, g) =>
+          stepApplyDefect(t, Continuation.ComposeK(first, Continuation.Step(g, Continuation.End())), fins)
+
+        case Continuation.ComposeK(first, second) =>
+          first match {
+            case _: Continuation.End[?] =>
+              stepApplyDefect(t, second, fins)
+
+            case Continuation.Step(_, _) =>
+              stepApplyDefect(t, second, fins)
+
+            case Continuation.Compose(inner, g) =>
+              stepApplyDefect(t, Continuation.ComposeK(inner, Continuation.Step(g, second)), fins)
+
+            case Continuation.ComposeK(f1, f2) =>
+              stepApplyDefect(t, Continuation.ComposeK(f1, Continuation.ComposeK(f2, second)), fins)
+          }
+      }
+
+    @tailrec
+    private def stepApplyFailure[E, A](
+      error: E,
+      cont: Continuation[E, ?, A],
+      fins: List[Finalizer]
+    ): InterpreterResult[E, A] =
+      cont match {
+        case _: Continuation.End[?] =>
+          InterpreterResult(Exit.Failure(error), fins)
+
+        case Continuation.Step(_, next) =>
+          stepApplyFailure(error, next, fins)
+
+        case Continuation.Compose(first, g) =>
+          stepApplyFailure(error, Continuation.ComposeK(first, Continuation.Step(g, Continuation.End())), fins)
+
+        case Continuation.ComposeK(first, second) =>
+          first match {
+            case _: Continuation.End[?] =>
+              stepApplyFailure(error, second, fins)
+
+            case Continuation.Step(_, _) =>
+              stepApplyFailure(error, second, fins)
+
+            case Continuation.Compose(inner, g) =>
+              stepApplyFailure(error, Continuation.ComposeK(inner, Continuation.Step(g, second)), fins)
+
+            case Continuation.ComposeK(f1, f2) =>
+              stepApplyFailure(error, Continuation.ComposeK(f1, Continuation.ComposeK(f2, second)), fins)
+          }
+      }
 
     /** Executes all finalizers in FILO (First-In-Last-Out) order with proper nesting support.
       *
       * Uses @tailrec for stack safety. Each finalizer is sub-evaluated via runFiberSafe (a
       * different method), so the recursive drainFinalizers call remains in tail position.
       */
+    private def recordDefect(current: Option[Throwable], throwable: Throwable): Option[Throwable] =
+      current match {
+        case Some(winner) =>
+          if (isFatal(winner) && !isFatal(throwable)) {
+            if (winner ne throwable) winner.addSuppressed(throwable)
+            current
+          } else if (!isFatal(winner) && isFatal(throwable)) {
+            if (winner ne throwable) throwable.addSuppressed(winner)
+            Some(throwable)
+          } else {
+            if (winner ne throwable) winner.addSuppressed(throwable)
+            current
+          }
+        case None => Some(throwable)
+      }
+
     @tailrec
-    private def drainFinalizers(fins: List[Finalizer]): Unit =
+    private def drainFinalizers(fins: List[Finalizer], defect: Option[Throwable] = None): Option[Throwable] =
       fins match {
-        case Nil => ()
+        case Nil => defect
         case fin :: rest =>
           val fibers = newFiberSet
-          val ir = runFiberSafe(EvalState.Eval(fin(), Continuation.End()), Nil, Hooks.Noop, None, fibers)
-          drainFinalizers(fibers.drainFinalizers(ir.finalizers) ::: rest)
+          val finEru =
+            try Right(fin())
+            catch {
+              case interrupted: InterruptedWithFinalizers => throw interrupted
+              case t: Throwable => Left(t)
+            }
+          finEru match {
+            case Left(t) =>
+              drainFinalizers(rest, recordDefect(defect, t))
+            case Right(eru) =>
+              val ir = runFiberSafe(EvalState.Eval(eru, Continuation.End()), Nil, Hooks.Noop, None, fibers)
+              val nextDefect = ir.exit match {
+                case Exit.Die(t) => recordDefect(defect, t)
+                case _ => defect
+              }
+              drainFinalizers(fibers.drainFinalizers(ir.finalizers) ::: rest, nextDefect)
+          }
       }
+
+    def drainFinalizersForRuntime(fins: List[Finalizer]): Option[Throwable] = drainFinalizers(fins)
 
     private def runWithObsStack[E, A](
       eru: Eru[E, A],
       scope: ScopeId,
       observer: EruObserver,
       fins: List[Finalizer]
-    ): (Either[E, A], List[Finalizer]) = {
+    ): (Exit[E, A], List[Finalizer]) = {
       val fibers = newFiberSet
       val ir = runFiberSafe(
         EvalState.Eval(eru, Continuation.End()),
@@ -1899,34 +2084,105 @@ object Eru {
         None,
         fibers
       )
-      val either = ir.exit match {
-        case Exit.Success(value) => Right(value)
-        case Exit.Failure(error) => Left(error)
+      val exit = ir.exit match {
         case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, ir.finalizers)
-        case Exit.Die(_) => throw new AssertionError("unreachable: Die not produced internally")
+        case other => other
       }
-      (either, ir.finalizers)
+      (exit, ir.finalizers)
     }
+
+    private def attachDefect(interrupted: InterruptedWithFinalizers, defect: Option[Throwable]): Unit =
+      defect.foreach { t =>
+        if (t ne interrupted) interrupted.addSuppressed(t)
+      }
+
+    private def completeSyncResult[E, A](exit: Exit[E, A], defect: Option[Throwable]): Either[Throwable, A] =
+      exit match {
+        case Exit.Interrupt(fid, cause) =>
+          val interrupted = new InterruptedWithFinalizers(fid, cause, Nil)
+          defect match {
+            case Some(t) if isFatal(t) =>
+              if (t ne interrupted) t.addSuppressed(interrupted)
+              Left(t)
+            case Some(t) =>
+              if (t ne interrupted) interrupted.addSuppressed(t)
+              Left(interrupted)
+            case None => Left(interrupted)
+          }
+        case Exit.Die(body) =>
+          defect match {
+            case Some(t) if isFatal(body) && !isFatal(t) =>
+              if (t ne body) body.addSuppressed(t)
+              Left(body)
+            case Some(t) =>
+              if (body ne t) t.addSuppressed(body)
+              Left(t)
+            case None => Left(body)
+          }
+        case Exit.Failure(error) =>
+          defect match {
+            case Some(t) =>
+              error match {
+                case e: Throwable if e ne t => t.addSuppressed(e)
+                case _ => ()
+              }
+              Left(t)
+            case None =>
+              error match {
+                case t: Throwable => Left(t)
+                case e => Left(EruException(e))
+              }
+          }
+        case Exit.Success(value) =>
+          defect match {
+            case Some(t) => Left(t)
+            case None => Right(value)
+          }
+      }
+
+    private def programOutcome[E, A](exit: Exit[E, A], defect: Option[Throwable]): Outcome =
+      Eru.Internals.mergeFinalizerDefect(exit, defect) match {
+        case Exit.Success(_) => Outcome.Success
+        case Exit.Failure(error) => Outcome.TypedFailure(error)
+        case Exit.Die(t) => Outcome.Defect(t)
+        case Exit.Interrupt(_, cause) => Outcome.Defect(new InterruptedException(cause.toString))
+      }
+
+    private def throwResult[A](result: Either[Throwable, A]): A =
+      result match {
+        case Right(value) => value
+        case Left(t) => throw t
+      }
 
     /** Observer-aware interpreter variant */
     def runSyncWithObserver[E, A](start: Eru[E, A], observer: EruObserver): A = {
       val scope = ScopeId.fresh()
       observer.onEvent(EruEvent.ProgramStart(scope))
-      val (either, fins) = runWithObsStack(start, scope, observer, Nil)
-      drainFinalizers(fins)
-      either match {
-        case Left(error) =>
-          error match {
-            case t: Throwable =>
-              observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.Defect(t)))
-            case e =>
-              observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.TypedFailure(e)))
-          }
-          handleRunResult(either)
-        case Right(value) =>
-          observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.Success))
-          value
-      }
+      val (exit, defect) =
+        try {
+          val (exit, fins) = runWithObsStack(start, scope, observer, Nil)
+          (exit, drainFinalizers(fins))
+        } catch {
+          case interrupted: InterruptedWithFinalizers =>
+            val defect = drainFinalizers(interrupted.finalizers)
+            defect match {
+              case Some(t) if isFatal(t) =>
+                if (t ne interrupted) t.addSuppressed(interrupted)
+                observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.Defect(t)))
+                throw t
+              case _ =>
+                attachDefect(interrupted, defect)
+                observer.onEvent(
+                  EruEvent.ProgramEnd(
+                    scope,
+                    Outcome.Defect(defect.getOrElse(new InterruptedException(interrupted.cause.toString)))
+                  )
+                )
+                throw interrupted
+            }
+        }
+      observer.onEvent(EruEvent.ProgramEnd(scope, programOutcome(exit, defect)))
+      throwResult(completeSyncResult(exit, defect))
     }
 
     /** Fiber-aware synchronous interpreter using eager evaluation with auto-join.
@@ -1938,28 +2194,28 @@ object Eru {
 
       val fibers = newFiberSet
 
-      try {
-        val (either, fins) = runFast(start, Nil)
-        drainFinalizers(fins)
-        handleRunResult(either)
-      } catch {
-        case _: FastPathUnsupported =>
-          try {
-            val ir = runFiberSafe(EvalState.Eval(start, Continuation.End()), Nil, Hooks.Noop, None, fibers)
-            drainFinalizers(fibers.drainFinalizers(ir.finalizers))
-            val either = ir.exit match {
-              case Exit.Success(value) => Right(value)
-              case Exit.Failure(error) => Left(error)
-              case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, Nil)
-              case Exit.Die(_) => throw new AssertionError("unreachable: Die not produced internally")
+      val result =
+        try {
+          val (exit, fins) = runFast(start, Nil)
+          completeSyncResult(exit, drainFinalizers(fins))
+        } catch {
+          case _: FastPathUnsupported =>
+            try {
+              val ir = runFiberSafe(EvalState.Eval(start, Continuation.End()), Nil, Hooks.Noop, None, fibers)
+              completeSyncResult(ir.exit, drainFinalizers(fibers.drainFinalizers(ir.finalizers)))
+            } catch {
+              case interrupted: InterruptedWithFinalizers =>
+                drainFinalizers(fibers.drainFinalizers(interrupted.finalizers)) match {
+                  case Some(t) if isFatal(t) =>
+                    if (t ne interrupted) t.addSuppressed(interrupted)
+                    Left(t)
+                  case defect =>
+                    attachDefect(interrupted, defect)
+                    Left(interrupted)
+                }
             }
-            handleRunResult(either)
-          } catch {
-            case interrupted: InterruptedWithFinalizers =>
-              drainFinalizers(fibers.drainFinalizers(interrupted.finalizers))
-              throw interrupted
-          }
-      }
+        }
+      throwResult(result)
     }
 
     /** Fiber-aware observer variant using runFiberSafe with eager evaluation and auto-join */
@@ -1970,45 +2226,67 @@ object Eru {
       val fibers = newFiberSet
 
       observer.onEvent(EruEvent.ProgramStart(scope))
-      try {
-        val ir = runFiberSafe(EvalState.Eval(start, Continuation.End()), Nil, hooks, None, fibers)
-
-        drainFinalizers(fibers.drainFinalizers(ir.finalizers))
-
-        ir.exit match {
-          case Exit.Success(value) =>
-            observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.Success))
-            value
-          case Exit.Failure(error) =>
-            error match {
-              case t: Throwable =>
+      val result =
+        try {
+          val ir = runFiberSafe(EvalState.Eval(start, Continuation.End()), Nil, hooks, None, fibers)
+          val defect = drainFinalizers(fibers.drainFinalizers(ir.finalizers))
+          observer.onEvent(EruEvent.ProgramEnd(scope, programOutcome(ir.exit, defect)))
+          completeSyncResult(ir.exit, defect)
+        } catch {
+          case interrupted: InterruptedWithFinalizers =>
+            val defect = drainFinalizers(fibers.drainFinalizers(interrupted.finalizers))
+            defect match {
+              case Some(t) if isFatal(t) =>
+                if (t ne interrupted) t.addSuppressed(interrupted)
                 observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.Defect(t)))
-                throw t
-              case e =>
-                observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.TypedFailure(e)))
-                throw EruException(e)
+                Left(t)
+              case _ =>
+                attachDefect(interrupted, defect)
+                observer.onEvent(
+                  EruEvent.ProgramEnd(
+                    scope,
+                    Outcome.Defect(defect.getOrElse(new InterruptedException(interrupted.cause.toString)))
+                  )
+                )
+                Left(interrupted)
             }
-          case Exit.Die(_) =>
-            throw new AssertionError("unreachable: Die not produced internally")
-          case Exit.Interrupt(fid, cause) =>
-            throw new InterruptedWithFinalizers(fid, cause, Nil)
         }
-      } catch {
-        case interrupted: InterruptedWithFinalizers =>
-          drainFinalizers(fibers.drainFinalizers(interrupted.finalizers))
-          observer.onEvent(
-            EruEvent.ProgramEnd(scope, Outcome.Defect(new InterruptedException(interrupted.cause.toString)))
-          )
-          throw interrupted
-      }
+      throwResult(result)
     }
 
   }
 
   private[eru] object Internals {
+
+    def drainFinalizers(finalizers: List[() => Eru[Nothing, Unit]]): Option[Throwable] =
+      Eru.interpreter.drainFinalizersForRuntime(finalizers)
+
+    def mergeFinalizerDefect[E, A](exit: Exit[E, A], finalizerDefect: Option[Throwable]): Exit[E, A] =
+      finalizerDefect match {
+        case Some(winning) =>
+          exit match {
+            case Exit.Die(body) if isFatal(body) && !isFatal(winning) =>
+              if (winning ne body) body.addSuppressed(winning)
+              Exit.Die(body)
+            case Exit.Die(body) =>
+              if (body ne winning) winning.addSuppressed(body)
+              Exit.Die(winning)
+            case Exit.Interrupt(fid, cause) =>
+              val interrupted = new InterruptedWithFinalizers(fid, cause, Nil)
+              if (winning ne interrupted) winning.addSuppressed(interrupted)
+              Exit.Die(winning)
+            case Exit.Failure(error: Throwable) =>
+              if (error ne winning) winning.addSuppressed(error)
+              Exit.Die(winning)
+            case _ => Exit.Die(winning)
+          }
+        case None => exit
+      }
+
     enum View[+E, +A] {
       case VSucceed(value: A)
       case VFail(error: E)
+      case VDefect[A0](throwable: Throwable) extends View[Nothing, A0]
       case VEffect(thunk: () => Either[Throwable, A])
       case VEffectTotal(thunk: () => A)
       case VChain[E0, From, To](source: Eru[E0, From], cont: Continuation[E0, From, To]) extends View[E0, To]
@@ -2032,6 +2310,7 @@ object Eru {
     def view[E, A](e: Eru[E, A]): View[E, A] = e match {
       case Succeed(value) => VSucceed(value)
       case Fail(error) => VFail(error)
+      case Defect(throwable) => VDefect(throwable)
       case Effect(thunk) => VEffect(thunk)
       case EffectTotal(thunk) => VEffectTotal(thunk)
       case Chain(source, cont) => VChain(source, cont)

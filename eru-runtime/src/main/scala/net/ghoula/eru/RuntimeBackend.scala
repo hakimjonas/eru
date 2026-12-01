@@ -1,6 +1,7 @@
 package net.ghoula.eru
 
 import java.util.concurrent.ConcurrentLinkedQueue
+import scala.util.control.NonFatal
 
 import net.ghoula.eru.prelude.*
 import net.ghoula.eru.trace.EruTrace
@@ -244,20 +245,20 @@ private[eru] object RuntimeBackend {
                         Exit.Interrupt(id, cause)
                       case other => other
                     }
-                    val widened: Exit[Any, Any] = exit match {
+                    val completedExit =
+                      Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+                    parentExit = completedExit match {
                       case Exit.Success(a) => Exit.Success(a)
                       case Exit.Failure(e) => Exit.Failure(e)
                       case Exit.Die(t) => Exit.Die(t)
                       case Exit.Interrupt(i, c) => Exit.Interrupt(i, c)
                     }
-                    parentExit = widened
 
-                    finalizers.foreach { finalizer =>
-                      try finalizer().unsafeRunSync()
-                      catch case _: Exception => ()
-                    }
-
-                    UnifiedFiber.complete(fiber, exit)
+                    UnifiedFiber.complete(fiber, completedExit)
+                  }
+                  parentExit match {
+                    case Exit.Die(t) if !NonFatal(t) => throw t
+                    case _ => ()
                   }
                 } catch {
                   case _: InterruptedException =>
@@ -269,6 +270,7 @@ private[eru] object RuntimeBackend {
                     UnifiedFiber.complete(fiber, Exit.Interrupt(id, cause))
                   case t: Throwable =>
                     UnifiedFiber.complete(fiber, Exit.Die(t))
+                    if (!NonFatal(t)) throw t
                 }
               }
 
@@ -315,20 +317,20 @@ private[eru] object RuntimeBackend {
                     Exit.Interrupt(id, cause)
                   case other => other
                 }
-                val widened: Exit[Any, Any] = exit match {
+                val completedExit =
+                  Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+                parentExit = completedExit match {
                   case Exit.Success(a) => Exit.Success(a)
                   case Exit.Failure(e) => Exit.Failure(e)
                   case Exit.Die(t) => Exit.Die(t)
                   case Exit.Interrupt(i, c) => Exit.Interrupt(i, c)
                 }
-                parentExit = widened
 
-                finalizers.foreach { finalizer =>
-                  try finalizer().unsafeRunSync()
-                  catch case _: Exception => ()
-                }
-
-                UnifiedFiber.complete(fiber, exit)
+                UnifiedFiber.complete(fiber, completedExit)
+              }
+              parentExit match {
+                case Exit.Die(t) if !NonFatal(t) => throw t
+                case _ => ()
               }
             } catch {
               case _: InterruptedException =>
@@ -340,6 +342,7 @@ private[eru] object RuntimeBackend {
                 UnifiedFiber.complete(fiber, Exit.Interrupt(id, cause))
               case t: Throwable =>
                 UnifiedFiber.complete(fiber, Exit.Die(t))
+                if (!NonFatal(t)) throw t
             }
           }
 
@@ -408,17 +411,14 @@ private[eru] object RuntimeBackend {
           EruTrace.setCurrentContext(parentTrace)
 
           val (exit, finalizers) = Eru.executeWithFinalizers(fa)
-          finalizers.foreach { finalizer =>
-            try finalizer().unsafeRunSync()
-            catch case _: Exception => ()
-          }
-          exit match {
+          val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+          completedExit match {
             case Exit.Success(a) =>
               trySet(() => Eru.succeed(Left(a)), () => rightThreadRef.get().foreach(_.interrupt()))
             case Exit.Failure(e1) =>
               trySet(() => Eru.fail(e1), () => rightThreadRef.get().foreach(_.interrupt()))
             case Exit.Die(t) =>
-              trySet(() => Eru.fail(t), () => rightThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.defect(t), () => rightThreadRef.get().foreach(_.interrupt()))
             case Exit.Interrupt(_, _) =>
               trySet(
                 () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
@@ -427,7 +427,7 @@ private[eru] object RuntimeBackend {
           }
         } catch {
           case t: Throwable =>
-            trySet(() => Eru.effectTotal(throw t), () => rightThreadRef.get().foreach(_.interrupt()))
+            trySet(() => Eru.defect(t), () => rightThreadRef.get().foreach(_.interrupt()))
         }
       }
 
@@ -439,17 +439,14 @@ private[eru] object RuntimeBackend {
           EruTrace.setCurrentContext(parentTrace)
 
           val (exit, finalizers) = Eru.executeWithFinalizers(fb)
-          finalizers.foreach { finalizer =>
-            try finalizer().unsafeRunSync()
-            catch case _: Exception => ()
-          }
-          exit match {
+          val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+          completedExit match {
             case Exit.Success(b) =>
               trySet(() => Eru.succeed(Right(b)), () => leftThreadRef.get().foreach(_.interrupt()))
             case Exit.Failure(e2) =>
               trySet(() => Eru.fail(e2), () => leftThreadRef.get().foreach(_.interrupt()))
             case Exit.Die(t) =>
-              trySet(() => Eru.fail(t), () => leftThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.defect(t), () => leftThreadRef.get().foreach(_.interrupt()))
             case Exit.Interrupt(_, _) =>
               trySet(
                 () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
@@ -458,7 +455,7 @@ private[eru] object RuntimeBackend {
           }
         } catch {
           case t: Throwable =>
-            trySet(() => Eru.effectTotal(throw t), () => leftThreadRef.get().foreach(_.interrupt()))
+            trySet(() => Eru.defect(t), () => leftThreadRef.get().foreach(_.interrupt()))
         }
       }
 
@@ -554,12 +551,12 @@ private[eru] object RuntimeBackend {
 
           val (exit, finalizers) = Eru.executeWithFinalizers(fa)
 
-          finalizers.foreach { finalizer =>
-            try finalizer().unsafeRunSync()
-            catch case _: Exception => ()
+          val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+          UnifiedFiber.complete(fiber, completedExit)
+          completedExit match {
+            case Exit.Die(t) if !NonFatal(t) => throw t
+            case _ => ()
           }
-
-          UnifiedFiber.complete(fiber, exit)
         }
 
         fiber: Fiber[E, A]

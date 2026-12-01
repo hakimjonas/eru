@@ -118,7 +118,14 @@ class PlatformBackendSpec extends EruTestSuite {
 
     val exceptionFiber = backend.fork(exceptionEffect).unsafeRunSync()
     exceptionFiber.await.unsafeRunSync() match {
-      case Exit.Die(throwable) => assert(throwable.getMessage.contains("exception-error"))
+      case Exit.Failure(throwable: RuntimeException) => assert(throwable.getMessage.contains("exception-error"))
+      case other => munit.Assertions.fail(s"Expected Failure with RuntimeException, got: $other")
+    }
+
+    val defectEffect = Eru.defect[String](new RuntimeException("defect-error"))
+    val defectFiber = backend.fork(defectEffect).unsafeRunSync()
+    defectFiber.await.unsafeRunSync() match {
+      case Exit.Die(throwable) => assert(throwable.getMessage.contains("defect-error"))
       case other => munit.Assertions.fail(s"Expected Die with RuntimeException, got: $other")
     }
   }

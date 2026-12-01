@@ -136,10 +136,10 @@ final class ValidationPatternsSpec extends EruTestSuite {
     }
   }
 
-  test("validatePar propagates defects (Throwables) immediately") {
+  test("validatePar propagates defects immediately") {
     val effects = List(
       Eru.succeed(1),
-      Eru.effect(throw new RuntimeException("defect")),
+      Eru.defect[Int](new RuntimeException("defect")),
       Eru.fail("typed_error")
     )
 

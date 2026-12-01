@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`Eru.defect`** — a first-class defect path. A defect is a `Throwable` that bypasses `attempt`,
+  `mapError`, and `recover`, runs `ensure`/`bracket` finalizers, and is rethrown at the run
+  boundary; at an `Exit` boundary it is `Exit.Die`.
+
+### Changed (breaking)
+
+- **Failure versus defect** — a typed `Throwable` now stays in the error channel at every
+  boundary. `Result.toExit` no longer converts a `Throwable` failure to `Exit.Die`; only a defect
+  does. `race`, `zipPar`, `zipParAll`, `parSequence`, `parSequenceAll`, `parTraverse`, `foreachParN`,
+  and `raceAll` deliver a defect as a defect. `fork` completes the child with `Exit.Die` and
+  rethrows a fatal defect on the child thread after the scope unwinds.
+
 ### Changed
 
 - **License** — moved from GPL-3.0-or-later to LGPL-3.0-or-later across the LICENSE file,
@@ -16,9 +30,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Race/timeout Throwable delivery** — a race participant's `Throwable` now fails the race
-  through the error channel, so `attempt`, `mapError`, `recover`, and `ensure` observe it while
-  `unsafeRunSync` still throws it and `Result.toExit` still reports `Exit.Die`.
+- **Race/timeout Throwable delivery** — a race participant's typed `Throwable` now fails the race
+  through the error channel, so `attempt`, `mapError`, `recover`, and `ensure` observe it.
+- **Promise defect completion** — `Promise.complete` with a defect completes the promise, wakes the
+  waiters, and defects the caller; `await` defects and `poll` retains `Exit.Die`.
+- **Fire-and-forget defects** — `At`/`After` rethrow a fatal on the timer thread and report a
+  non-fatal defect to the JVM uncaught-exception handler.
+- **`forkBatch` fatal defects** — a winning fatal is rethrown on the child thread, matching `fork`.
 - **Fatal race participants** — a fatal error in a race participant now releases the race latch
   and is rethrown on the caller instead of hanging or letting the other participant or the timeout
   win. A fatal that arrives after the other participant has already won is not surfaced.

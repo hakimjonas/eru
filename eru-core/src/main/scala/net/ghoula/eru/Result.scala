@@ -80,7 +80,8 @@ object Result {
 
   /** Converts a `Result` to an `Exit` value.
     *
-    * Typed errors become `Exit.Failure`, throwables become `Exit.Die`.
+    * A typed error, including a `Throwable`, becomes `Exit.Failure`. `Exit.Die` is reserved for
+    * defects, which are not represented in `Result`.
     *
     * @param result
     *   the `Result` to convert
@@ -93,10 +94,6 @@ object Result {
     */
   def toExit[E, A](result: Result[E, A]): Exit[E, A] = result match {
     case Success(value) => Exit.Success(value)
-    case Failure(err) =>
-      err match {
-        case throwable: Throwable => Exit.Die(throwable)
-        case error => Exit.Failure(error)
-      }
+    case Failure(error) => Exit.Failure(error)
   }
 }
