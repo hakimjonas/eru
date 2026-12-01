@@ -185,7 +185,7 @@ class FiberStressSpec extends EruTestSuite {
               exit match {
                 case Exit.Success(value) => Eru.succeed(value)
                 case Exit.Failure(error) => Eru.fail(error)
-                case Exit.Die(t) => Eru.effect(throw t)
+                case Exit.Die(t) => Eru.defect(t)
                 case Exit.Interrupt(_, _) => Eru.succeed(42)
               }
             )
@@ -218,7 +218,7 @@ class FiberStressSpec extends EruTestSuite {
       def createMixedEffect(id: Int): Eru[String, Int] = {
         if (id % 10 == 0) Eru.fail(s"error-$id")
         else if (id % 23 == 0)
-          Eru.effect(throw new RuntimeException(s"defect-$id")).mapError(_ => s"defect-$id")
+          Eru.defect[Int](new RuntimeException(s"defect-$id")).mapError(_ => s"defect-$id")
         else Eru.succeed(id)
       }
 
@@ -402,7 +402,7 @@ class FiberStressSpec extends EruTestSuite {
               exit match {
                 case Exit.Success(value) => Eru.succeed(value)
                 case Exit.Failure(e) => Eru.fail(e)
-                case Exit.Die(t) => Eru.effect(throw t)
+                case Exit.Die(t) => Eru.defect(t)
                 case Exit.Interrupt(_, _) => Eru.succeed("interrupted")
               }
             )
@@ -492,7 +492,7 @@ class FiberStressSpec extends EruTestSuite {
               exit match {
                 case Exit.Success(value) => Eru.succeed(value)
                 case Exit.Failure(e) => Eru.fail(e)
-                case Exit.Die(t) => Eru.effect(throw t)
+                case Exit.Die(t) => Eru.defect(t)
                 case Exit.Interrupt(_, _) => Eru.succeed("interrupted")
               }
             )

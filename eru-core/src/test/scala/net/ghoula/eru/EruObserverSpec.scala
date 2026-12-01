@@ -103,7 +103,7 @@ class EruObserverSpec extends munit.FunSuite {
     val obs = new CollectingObserver
     val ex = new RuntimeException("boom")
     intercept[RuntimeException] {
-      Eru.effect[Int](throw ex).unsafeRunSyncWith(obs)
+      Eru.defect[Int](ex).unsafeRunSyncWith(obs)
     }
     assertEquals(obs.events.size, 2)
     val start = obs.events.head

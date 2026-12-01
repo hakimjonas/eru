@@ -124,9 +124,9 @@ try {
 assert(cleaned == true)
 ```
 
-A `Throwable` from `Eru.effect` is a typed failure inside the run: `attempt` returns it as
-`Result.Failure` and `ensure` runs. It becomes `Exit.Die` only at an `Exit` boundary
-(`Result.toExit`), and `unsafeRunSync` rethrows it at the top.
+A typed `Throwable` from `Eru.effect` is a failure inside the run: `attempt` returns it as
+`Result.Failure` and `ensure` runs. It stays `Exit.Failure` at an `Exit` boundary, and
+`unsafeRunSync` rethrows it at the top. Only a defect (`Eru.defect`) becomes `Exit.Die`.
 
 ## Advanced resource patterns
 

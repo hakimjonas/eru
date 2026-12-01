@@ -1,6 +1,7 @@
 package net.ghoula.eru
 
 import java.util.concurrent.ConcurrentLinkedQueue
+import scala.util.control.NonFatal
 
 import net.ghoula.eru.prelude.*
 import net.ghoula.eru.trace.EruTrace
@@ -259,6 +260,10 @@ private[eru] object RuntimeBackend {
 
                     UnifiedFiber.complete(fiber, exit)
                   }
+                  parentExit match {
+                    case Exit.Die(t) if !NonFatal(t) => throw t
+                    case _ => ()
+                  }
                 } catch {
                   case _: InterruptedException =>
                     val cause = fiber.currentState match {
@@ -269,6 +274,7 @@ private[eru] object RuntimeBackend {
                     UnifiedFiber.complete(fiber, Exit.Interrupt(id, cause))
                   case t: Throwable =>
                     UnifiedFiber.complete(fiber, Exit.Die(t))
+                    if (!NonFatal(t)) throw t
                 }
               }
 
@@ -330,6 +336,10 @@ private[eru] object RuntimeBackend {
 
                 UnifiedFiber.complete(fiber, exit)
               }
+              parentExit match {
+                case Exit.Die(t) if !NonFatal(t) => throw t
+                case _ => ()
+              }
             } catch {
               case _: InterruptedException =>
                 val cause = fiber.currentState match {
@@ -340,6 +350,7 @@ private[eru] object RuntimeBackend {
                 UnifiedFiber.complete(fiber, Exit.Interrupt(id, cause))
               case t: Throwable =>
                 UnifiedFiber.complete(fiber, Exit.Die(t))
+                if (!NonFatal(t)) throw t
             }
           }
 
@@ -418,7 +429,7 @@ private[eru] object RuntimeBackend {
             case Exit.Failure(e1) =>
               trySet(() => Eru.fail(e1), () => rightThreadRef.get().foreach(_.interrupt()))
             case Exit.Die(t) =>
-              trySet(() => Eru.fail(t), () => rightThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.defect(t), () => rightThreadRef.get().foreach(_.interrupt()))
             case Exit.Interrupt(_, _) =>
               trySet(
                 () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
@@ -427,7 +438,7 @@ private[eru] object RuntimeBackend {
           }
         } catch {
           case t: Throwable =>
-            trySet(() => Eru.effectTotal(throw t), () => rightThreadRef.get().foreach(_.interrupt()))
+            trySet(() => Eru.defect(t), () => rightThreadRef.get().foreach(_.interrupt()))
         }
       }
 
@@ -449,7 +460,7 @@ private[eru] object RuntimeBackend {
             case Exit.Failure(e2) =>
               trySet(() => Eru.fail(e2), () => leftThreadRef.get().foreach(_.interrupt()))
             case Exit.Die(t) =>
-              trySet(() => Eru.fail(t), () => leftThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.defect(t), () => leftThreadRef.get().foreach(_.interrupt()))
             case Exit.Interrupt(_, _) =>
               trySet(
                 () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
@@ -458,7 +469,7 @@ private[eru] object RuntimeBackend {
           }
         } catch {
           case t: Throwable =>
-            trySet(() => Eru.effectTotal(throw t), () => leftThreadRef.get().foreach(_.interrupt()))
+            trySet(() => Eru.defect(t), () => leftThreadRef.get().foreach(_.interrupt()))
         }
       }
 

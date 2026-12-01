@@ -210,7 +210,7 @@ class ResultPropertySpec extends munit.ScalaCheckSuite {
     }
   }
 
-  property("Result.toExit converts Throwable failures to Exit.Die") {
+  property("Result.toExit keeps Throwable failures as Exit.Failure") {
     forAll(
       Gen.oneOf(
         new RuntimeException("runtime"),
@@ -220,7 +220,7 @@ class ResultPropertySpec extends munit.ScalaCheckSuite {
     ) { throwable =>
       val result = Result.Failure(throwable)
       val exit = Result.toExit(result)
-      exit == Exit.Die(throwable)
+      exit == Exit.Failure(throwable)
     }
   }
 

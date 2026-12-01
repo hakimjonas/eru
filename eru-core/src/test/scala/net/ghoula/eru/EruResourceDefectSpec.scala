@@ -19,17 +19,13 @@ final class EruResourceDefectSpec extends munit.FunSuite {
 
     val boom = new RuntimeException("boom")
 
-    val prog: Eru[Throwable, Int] = acquire.bracket(release) { _ =>
-      Eru.effect[Int](throw boom)
+    val prog: Eru[Nothing, Int] = acquire.bracket(release) { _ =>
+      Eru.defect[Int](boom)
     }
 
-    val exit = prog.attempt.map(Result.toExit).unsafeRunSync()
+    val thrown = intercept[RuntimeException](prog.unsafeRunSync())
 
-    exit match {
-      case Exit.Die(t) => assertEquals(t, boom)
-      case other => fail(s"expected Die, got $other")
-    }
-
+    assertEquals(thrown, boom)
     assertEquals(released, 1)
   }
 
@@ -37,17 +33,13 @@ final class EruResourceDefectSpec extends munit.FunSuite {
     var released = 0
     val acquireException = new RuntimeException("acquire failed")
 
-    val acquire: Eru[Throwable, String] = Eru.effect[String](throw acquireException)
+    val acquire: Eru[Nothing, String] = Eru.defect[String](acquireException)
     val release: String => Eru[Nothing, Unit] = _ => Eru.effect { released += 1; () }.attempt.flatMap(_ => Eru.unit)
 
     val prog = acquire.bracket(release) { res => Eru.succeed(res.length) }
-    val exit = prog.attempt.map(Result.toExit).unsafeRunSync()
+    val thrown = intercept[RuntimeException](prog.unsafeRunSync())
 
-    exit match {
-      case Exit.Die(t) => assertEquals(t, acquireException)
-      case other => fail(s"expected Die, got $other")
-    }
-
+    assertEquals(thrown, acquireException)
     assertEquals(released, 0)
   }
 
@@ -104,17 +96,13 @@ final class EruResourceDefectSpec extends munit.FunSuite {
 
     val prog = outerAcquire.bracket(outerRelease) { _ =>
       innerAcquire.bracket(innerRelease) { _ =>
-        Eru.effect[Int](throw boom)
+        Eru.defect[Int](boom)
       }
     }
 
-    val exit = prog.attempt.map(Result.toExit).unsafeRunSync()
+    val thrown = intercept[RuntimeException](prog.unsafeRunSync())
 
-    exit match {
-      case Exit.Die(t) => assertEquals(t, boom)
-      case other => fail(s"expected Die, got $other")
-    }
-
+    assertEquals(thrown, boom)
     assertEquals(cleanupOrder, List("inner", "outer"))
   }
 
@@ -122,6 +110,8 @@ final class EruResourceDefectSpec extends munit.FunSuite {
     var resource1Released = false
     var resource2Released = false
     var resource3Released = false
+
+    val chainDefect = new RuntimeException("chain defect")
 
     val chain = for {
       r1 <- Eru
@@ -133,16 +123,12 @@ final class EruResourceDefectSpec extends munit.FunSuite {
       r3 <- Eru
         .succeed("res3")
         .autoCleanup(_ => Eru.effect { resource3Released = true; () }.attempt.flatMap(_ => Eru.unit))
-      _ <- Eru.effect[Unit](throw new RuntimeException("chain defect"))
+      _ <- Eru.defect[Unit](chainDefect)
     } yield (r1, r2, r3)
 
-    val exit = chain.attempt.map(Result.toExit).unsafeRunSync()
+    val thrown = intercept[RuntimeException](chain.unsafeRunSync())
 
-    exit match {
-      case Exit.Die(_) => ()
-      case other => fail(s"expected Die, got $other")
-    }
-
+    assertEquals(thrown, chainDefect)
     assert(resource1Released, "Resource 1 should be released")
     assert(resource2Released, "Resource 2 should be released")
     assert(resource3Released, "Resource 3 should be released")
@@ -156,15 +142,11 @@ final class EruResourceDefectSpec extends munit.FunSuite {
     val prog = Eru
       .fail(originalError)
       .ensure(Eru.effect { cleaned = true; () }.attempt.flatMap(_ => Eru.unit))
-      .recoverWith { case _ => Eru.effect[Int](throw recoveryDefect) }
+      .recoverWith { case _ => Eru.defect[Int](recoveryDefect) }
 
-    val exit = prog.attempt.map(Result.toExit).unsafeRunSync()
+    val thrown = intercept[RuntimeException](prog.unsafeRunSync())
 
-    exit match {
-      case Exit.Die(t) => assertEquals(t, recoveryDefect)
-      case other => fail(s"expected Die, got $other")
-    }
-
+    assertEquals(thrown, recoveryDefect)
     assert(cleaned, "Cleanup should have occurred despite recovery defect")
   }
 }

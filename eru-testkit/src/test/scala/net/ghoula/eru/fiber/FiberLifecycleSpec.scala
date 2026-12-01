@@ -54,14 +54,14 @@ class FiberLifecycleSpec extends EruTestSuite {
     assertEquals(exit, Exit.Failure(error))
   }
 
-  /** Validates that fiber await returns Exit.Die for thrown exceptions.
+  /** Validates that fiber await returns Exit.Die for a defect.
     *
-    * Tests that when a fiber throws an untyped exception, await returns the exception wrapped in an
-    * Exit.Die value.
+    * Tests that a fiber terminating with a defect returns the throwable wrapped in an Exit.Die
+    * value.
     */
-  test("fiber await returns Exit.Die for thrown exception") {
+  test("fiber await returns Exit.Die for a defect") {
     val exception = new RuntimeException("test exception")
-    val effect = Eru.effect(throw exception)
+    val effect = Eru.defect[Int](exception)
 
     val fiber = effect.fork.unsafeRunSync()
     val exit = fiber.await.unsafeRunSync()

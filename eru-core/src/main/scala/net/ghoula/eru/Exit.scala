@@ -29,10 +29,10 @@ enum Exit[+E, +A] {
     */
   case Failure(error: E)
 
-  /** Failure due to an unexpected throwable.
+  /** Termination due to a defect: a `Throwable` that bypassed the typed error channel.
     *
     * @param throwable
-    *   the throwable that caused the failure
+    *   the throwable that caused the defect
     */
   case Die(throwable: Throwable)
 

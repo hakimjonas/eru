@@ -135,8 +135,8 @@ object RuntimeExtensions {
     /** Races this effect against another, returning the first result to complete.
       *
       * A participant's typed error, including a `Throwable`, fails the race through the returned
-      * effect's error channel and is observed by `attempt`, `mapError`, and `ensure`; a `Throwable`
-      * crossing a fiber boundary is still `Exit.Die` under `Result.toExit`.
+      * effect's error channel and is observed by `attempt`, `mapError`, and `ensure`; a defect
+      * crossing a fiber boundary is `Exit.Die`, while a typed `Throwable` stays `Exit.Failure`.
       *
       * The losing effect's thread receives an interrupt; the race does not wait for the loser's
       * finalizers to run.
@@ -151,8 +151,9 @@ object RuntimeExtensions {
 
     /** Adds a timeout to this effect, failing with TimeoutException if not completed in time.
       *
-      * A `Throwable` from the computation fails the timeout through the error channel, so `attempt`
-      * and `mapError` observe it; only a real timeout produces `TimeoutException`.
+      * A typed `Throwable` from the computation fails the timeout through the error channel, so
+      * `attempt` and `mapError` observe it; a defect bypasses them. Only a real timeout produces
+      * `TimeoutException`.
       *
       * @param duration
       *   maximum duration to wait for completion
@@ -222,9 +223,12 @@ object RuntimeExtensions {
 
     /** Executes this effect and returns a structured Exit value instead of throwing.
       *
+      * Typed failures, including a `Throwable`, become `Exit.Failure`. A defect is not captured: it
+      * is rethrown from this call.
+      *
       * @return
-      *   the Exit representing success, typed failure, or defect; interruption is not captured in
-      *   the Exit and propagates as a thrown exception
+      *   the Exit representing success or typed failure; interruption and defects are not captured
+      *   and propagate as thrown exceptions
       */
     def runExit(): Exit[E, A] = self.attempt.map(Result.toExit).unsafeRunSync()
 

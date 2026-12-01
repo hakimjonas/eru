@@ -251,7 +251,7 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
         b <- exitB match {
           case Exit.Success(value) => Eru.succeed(value)
           case Exit.Failure(error) => Eru.fail(error)
-          case Exit.Die(t) => Eru.effect(throw t)
+          case Exit.Die(t) => Eru.defect(t)
           case Exit.Interrupt(_, _) =>
             Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") }
         }
@@ -264,7 +264,7 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
         a <- exitA match {
           case Exit.Success(value) => Eru.succeed(value)
           case Exit.Failure(error) => Eru.fail(error)
-          case Exit.Die(t) => Eru.effect(throw t)
+          case Exit.Die(t) => Eru.defect(t)
           case Exit.Interrupt(_, _) =>
             Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") }
         }
@@ -277,12 +277,12 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
         exitB <- fiberB.await
         result <- (exitA, exitB) match {
           case (Exit.Success(a), Exit.Success(b)) => Eru.succeed((a, b))
+          case (Exit.Die(t), _) => Eru.defect(t)
+          case (_, Exit.Die(t)) => Eru.defect(t)
           case (Exit.Failure(e1), Exit.Failure(_)) =>
             Eru.fail(e1)
           case (Exit.Failure(e), _) => Eru.fail(e)
           case (_, Exit.Failure(e)) => Eru.fail(e)
-          case (Exit.Die(t), _) => Eru.effect(throw t)
-          case (_, Exit.Die(t)) => Eru.effect(throw t)
           case (Exit.Interrupt(_, _), Exit.Interrupt(_, _)) =>
             Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: both fibers interrupted") }
           case (Exit.Interrupt(_, _), Exit.Success(_)) =>
@@ -351,16 +351,16 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
         result <- (exitA, exitB) match {
           case (Exit.Success(a), Exit.Success(b)) =>
             Eru.succeed((a, b))
+          case (Exit.Die(t), _) =>
+            Eru.defect(t)
+          case (_, Exit.Die(t)) =>
+            Eru.defect(t)
           case (Exit.Failure(e1), Exit.Failure(e2)) =>
             Eru.fail(ParallelErrors(e1, List(e2)))
           case (Exit.Failure(e), _) =>
             Eru.fail(e)
           case (_, Exit.Failure(e)) =>
             Eru.fail(e)
-          case (Exit.Die(t), _) =>
-            Eru.effect(throw t)
-          case (_, Exit.Die(t)) =>
-            Eru.effect(throw t)
           case (Exit.Interrupt(id1, _), Exit.Interrupt(id2, _)) =>
             Eru.interruptibleBlocking {
               throw new InterruptedException(s"ZipParAll: both fibers interrupted: $id1, $id2")
@@ -385,8 +385,10 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
     *   - If both effects are computations, they race concurrently
     *
     * A participant's typed error, including a `Throwable`, fails the race through the returned
-    * effect's error channel and is observed by `attempt`, `mapError`, and `ensure`; a `Throwable`
-    * crossing a fiber boundary is still `Exit.Die` under `Result.toExit`.
+    * effect's error channel and is observed by `attempt`, `mapError`, and `ensure`; a defect
+    * crossing a fiber boundary is `Exit.Die`, while a typed `Throwable` stays `Exit.Failure`. A
+    * fatal error in a participant releases the race's latch and is rethrown on the caller; a fatal
+    * that arrives after the other participant has already won is not surfaced.
     *
     * When actual racing occurs, the loser's thread receives an interrupt; the race does not wait
     * for the loser's finalizers to run.
@@ -550,8 +552,8 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
 
   private type Policy = EruRuntime.Policy
 
-  /** Retries on typed failure according to the provided policy. Defects (Throwables) are propagated
-    * without retrying. If the typed error channel E happens to include Throwable, failures that are
+  /** Retries on typed failure according to the provided policy. Defects are propagated without
+    * retrying. If the typed error channel E happens to include Throwable, failures that are
     * instances of Throwable will not be retried.
     */
   def retry[E, A](policy: Policy)(fa: Eru[E, A]): Eru[E, A] =
@@ -684,7 +686,7 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
                 val dies = exits.collect { case Exit.Die(throwable) => throwable }
 
                 if (dies.nonEmpty) {
-                  Eru.effect(throw dies.head)
+                  Eru.defect(dies.head)
                 } else if (errors.nonEmpty) {
                   Eru.fail(errors.head)
                 } else {
@@ -750,7 +752,7 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
               val dies = exits.collect { case Exit.Die(throwable) => throwable }
 
               if (dies.nonEmpty) {
-                Eru.effect(throw dies.head)
+                Eru.defect(dies.head)
               } else if (errors.nonEmpty) {
                 if (errors.size == 1) {
                   Eru.fail(errors.head)
@@ -1036,7 +1038,7 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
               val defects = exits.collect { case Exit.Die(throwable) => throwable }
 
               defects.headOption match {
-                case Some(throwable) => Eru.effect(throw throwable)
+                case Some(throwable) => Eru.defect(throwable)
                 case None =>
                   if (errors.nonEmpty) {
                     Eru.succeed(Left(errors))

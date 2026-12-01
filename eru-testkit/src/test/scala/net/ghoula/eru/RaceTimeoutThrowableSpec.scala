@@ -10,10 +10,10 @@ import net.ghoula.eru.test.EruTestSuite
 /** Race and timeout delivery of a participant's `Throwable`.
   *
   * A participant that fails with a `Throwable` must fail the race through the returned effect's
-  * typed error channel, so `attempt`, `mapError`, `recover`, and `ensure` observe it. The
-  * `Throwable` -> `Exit.Die` conversion remains the rule only at fiber boundaries. These tests use
-  * real timing and the JVM backend; the first test guards against a fallback backend producing a
-  * false green.
+  * typed error channel, so `attempt`, `mapError`, `recover`, and `ensure` observe it. A typed
+  * `Throwable` stays `Exit.Failure` at a fiber boundary; only a defect becomes `Exit.Die`. These
+  * tests use real timing and the JVM backend; the first test guards against a fallback backend
+  * producing a false green.
   */
 final class RaceTimeoutThrowableSpec extends EruTestSuite {
 
@@ -124,10 +124,22 @@ final class RaceTimeoutThrowableSpec extends EruTestSuite {
     assert(ex eq boom, s"unsafeRunSync must rethrow the participant's Throwable, got $ex")
   }
 
-  test("R14: a Throwable crossing a fiber boundary is still Exit.Die") {
+  test("R14: a typed Throwable crossing a fiber boundary stays Exit.Failure") {
     val exit = thrown.fork.flatMap(_.await).unsafeRunSync()
 
-    assertEquals(exit, Exit.Die(boom))
+    assertEquals(exit, Exit.Failure(boom))
+  }
+
+  test("R15: a raced defect is not caught by attempt and outer ensure runs") {
+    val flag = new AtomicBoolean(false)
+    val thrownDefect = Eru.defect[Int](boom)
+
+    val thrownByBoundary = intercept[RuntimeException](
+      thrownDefect.race(slow).ensure(Eru.effectTotal(flag.set(true))).attempt.unsafeRunSync()
+    )
+
+    assert(thrownByBoundary eq boom, s"attempt must not catch the race defect, got $thrownByBoundary")
+    assert(flag.get(), "outer ensure must run when the race terminates with a defect")
   }
 
   /** A participant thread must never leave the caller waiting on the latch. */

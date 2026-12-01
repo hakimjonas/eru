@@ -81,22 +81,23 @@ object EruObserver {
       */
     case Success
 
-    /** Program failure with a typed, domain-specific error.
+    /** Program failure with a typed error.
       *
       * The program failed through Eru's typed error channel. The error is part of the program's
-      * domain logic, not a defect.
+      * typed logic and may itself be a `Throwable`; it is not a defect.
       *
       * @param error
       *   the typed error value that caused the program to fail
       */
     case TypedFailure(error: Any)
 
-    /** Program failure due to an unexpected throwable (defect).
+    /** Program failure due to a defect.
       *
-      * A defect is a throwable that escaped the typed error channel.
+      * A defect is a throwable that bypassed the typed error channel and is not represented in
+      * `Result`. At an `Exit` boundary it is `Exit.Die`.
       *
       * @param throwable
-      *   the unexpected Throwable that caused the program to fail
+      *   the throwable that caused the program to fail
       */
     case Defect(throwable: Throwable)
   }

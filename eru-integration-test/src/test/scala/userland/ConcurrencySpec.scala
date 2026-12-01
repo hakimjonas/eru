@@ -125,9 +125,9 @@ final class ConcurrencySpec extends munit.FunSuite {
     val empty: List[Eru[Nothing, String]] = List.empty
     val result = raceAll(empty).runExit()
     result match {
-      case Exit.Die(ex: IllegalArgumentException) =>
+      case Exit.Failure(ex: IllegalArgumentException) =>
         assert(ex.getMessage.contains("empty list"))
-      case other => fail(s"expected IllegalArgumentException, got $other")
+      case other => fail(s"expected Failure with IllegalArgumentException, got $other")
     }
   }
 
