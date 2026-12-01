@@ -72,7 +72,8 @@ thread after the structured scope unwinds.
   defect wins and the interruption is suppressed as an `InterruptedException`.
 - `raceAll(Nil)` raises `IllegalArgumentException` as a typed `Throwable` failure, not a defect.
   The empty-list guard is part of the typed API and is observable through `attempt`.
-- A fatal defect is rethrown on the child thread by `fork`. A fatal that arrives after another
+- A fatal defect is rethrown on the child thread by `fork` when it is the winning defect; a fatal
+  suppressed under a non-fatal finalizer defect is not rethrown. A fatal that arrives after another
   participant has already won a race is not surfaced.
 
 ## Alternatives
