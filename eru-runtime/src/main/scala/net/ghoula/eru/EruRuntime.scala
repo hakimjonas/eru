@@ -237,36 +237,47 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
     * // Prints "cleanup" - finalizers always execute
     *   }}}
     */
-  def zipPar[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, (A, B)] =
+  def zipPar[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, (A, B)] = {
+    import Eru.Internals.View.*
     if (Eru.isPureValue(fa) && Eru.isPureValue(fb)) {
       for {
         a <- fa
         b <- fb
       } yield (a, b)
     } else if (Eru.isPureValue(fa)) {
-      for {
-        fiberB <- fork(fb)
-        exitB <- fiberB.await
-        result <- exitB match {
-          case Exit.Die(t) => Eru.defect(t)
-          case Exit.Success(value) => fa.map(a => (a, value))
-          case Exit.Failure(error) => fa.flatMap(_ => Eru.fail(error))
-          case Exit.Interrupt(_, _) =>
-            fa.flatMap(_ => Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") })
-        }
-      } yield result
+      Eru.Internals.view(fa) match {
+        case VFail(error) => Eru.fail(error)
+        case _ =>
+          for {
+            a <- fa
+            fiberB <- fork(fb)
+            exitB <- fiberB.await
+            result <- exitB match {
+              case Exit.Success(value) => Eru.succeed((a, value))
+              case Exit.Failure(error) => Eru.fail(error)
+              case Exit.Die(t) => Eru.defect(t)
+              case Exit.Interrupt(_, _) =>
+                Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") }
+            }
+          } yield result
+      }
     } else if (Eru.isPureValue(fb)) {
-      for {
-        fiberA <- fork(fa)
-        exitA <- fiberA.await
-        result <- exitA match {
-          case Exit.Die(t) => Eru.defect(t)
-          case Exit.Success(value) => fb.map(b => (value, b))
-          case Exit.Failure(error) => fb.flatMap(_ => Eru.fail(error))
-          case Exit.Interrupt(_, _) =>
-            fb.flatMap(_ => Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") })
-        }
-      } yield result
+      Eru.Internals.view(fb) match {
+        case VFail(error) => Eru.fail(error)
+        case _ =>
+          for {
+            fiberA <- fork(fa)
+            b <- fb
+            exitA <- fiberA.await
+            result <- exitA match {
+              case Exit.Success(value) => Eru.succeed((value, b))
+              case Exit.Failure(error) => Eru.fail(error)
+              case Exit.Die(t) => Eru.defect(t)
+              case Exit.Interrupt(_, _) =>
+                Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") }
+            }
+          } yield result
+      }
     } else {
       for {
         fiberA <- fork(fa)
@@ -290,6 +301,7 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
         }
       } yield result
     }
+  }
 
   /** Executes two effects in parallel, collecting all errors if both fail.
     *

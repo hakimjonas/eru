@@ -44,14 +44,18 @@ back to the slow path.
 
 The finalizer drain is shared by the synchronous run boundary and the runtime's fiber and race
 boundaries (`Eru.Internals.drainFinalizers`). It records the first finalizer defect as the winner
-and adds each later finalizer defect to its suppressed list. The boundary then merges the body
-exit: `Success` or `Failure` plus a finalizer defect yields `Exit.Die` of the finalizer defect, and
-a body `Die` is added as suppressed to the winning finalizer defect. A typed failure is dropped
-when a defect wins because it is not a `Throwable` that can be suppressed.
+and adds each later finalizer defect to its suppressed list. Fatal precedence applies: a
+non-`NonFatal` defect wins over a non-fatal one, and the non-fatal defect is suppressed. The
+boundary then merges the body exit: `Success` or a typed failure plus a finalizer defect yields
+`Exit.Die` of the winning finalizer defect; a body `Die` is suppressed on the winning finalizer
+defect, unless the body is fatal and the winner is not, in which case the body wins and the winner
+is suppressed. A typed `Throwable` failure is suppressed on the winning defect; a non-`Throwable`
+typed failure is dropped because it cannot be a suppressed exception.
 
-At a synchronous interruption the `InterruptedWithFinalizers` stays primary and the finalizer
-defect is suppressed on it. At an `Exit` boundary a defect wins and an `InterruptedException`
-representing the interruption is suppressed on the defect. Neither is dropped.
+At a synchronous interruption a non-fatal finalizer defect is suppressed on the
+`InterruptedWithFinalizers`; a fatal finalizer defect wins and the interruption is suppressed on
+it. At an `Exit` boundary a defect wins and an `InterruptedException` representing the interruption
+is suppressed on the defect.
 
 `fork` completes the fiber with `Exit.Die` for a defect and rethrows a fatal defect on the child
 thread after the structured scope unwinds.
@@ -63,18 +67,25 @@ thread after the structured scope unwinds.
   surfaced and wins over the body's result.
 - A typed `Throwable` crossing a fiber boundary is `Exit.Failure`; only a defect is `Exit.Die`.
 - `race`, `timeout`, `zipPar`, `parSequence`, and `raceAll` deliver a defect as a defect.
-- Defects are not composed into a `Cause` tree. The first finalizer defect wins; the body defect
-  and later finalizer defects are suppressed on it with `Throwable.addSuppressed`. If two fibers
-  defect, the combinator surfaces one. A losing race participant's defect follows the winner-first
-  rule. A composed `Cause` would need its own ADR.
-- Interruption versus finalizer defect: at a synchronous boundary the
-  `InterruptedWithFinalizers` is thrown with the defect suppressed; at an `Exit` boundary the
-  defect wins and the interruption is suppressed as an `InterruptedException`.
+- Defects are not composed into a `Cause` tree. Fatal precedence selects the winner; the body
+  defect and later finalizer defects are suppressed on it with `Throwable.addSuppressed`. If two
+  fibers defect, the combinator surfaces one. A losing race participant's defect follows the
+  winner-first rule. A composed `Cause` would need its own ADR.
+- Interruption versus finalizer defect: at a synchronous boundary a non-fatal defect is suppressed
+  on the `InterruptedWithFinalizers`; a fatal defect wins. At an `Exit` boundary the defect wins
+  and the interruption is suppressed as an `InterruptedException`.
+- `zipPar` preserves its documented pure-failure short-circuit: when one side is a pure `Fail`, the
+  other side is not executed, so a defect on the unrun side is not observed. In the concurrent
+  branch a defect wins over a typed failure.
+- `At`/`After` scheduled tasks use the shared drain and rethrow a fatal defect on the timer thread.
+  A non-fatal defect in a fire-and-forget scheduled task is discarded.
+- `Promise.complete` aborts on a defect: the promise stays pending and parked waiters remain
+  parked. Callers must complete with a typed failure or interrupt the waiters. Defect completion
+  needs a suspension-channel change and is deferred to its own change.
 - `raceAll(Nil)` raises `IllegalArgumentException` as a typed `Throwable` failure, not a defect.
   The empty-list guard is part of the typed API and is observable through `attempt`.
-- A fatal defect is rethrown on the child thread by `fork` when it is the winning defect; a fatal
-  suppressed under a non-fatal finalizer defect is not rethrown. A fatal that arrives after another
-  participant has already won a race is not surfaced.
+- A fatal defect is rethrown on the child thread by `fork` when it is the winning defect. A fatal
+  that arrives after another participant has already won a race is not surfaced.
 
 ## Alternatives
 

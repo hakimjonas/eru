@@ -39,6 +39,10 @@ trait Promise[E, A] {
 
   /** Completes this `Promise` with the result of another effect if it has not been completed yet.
     *
+    * A defect in `effect` is not a typed failure. It aborts the completion before the promise
+    * transitions: the defect is rethrown, the promise stays pending, and any parked waiters remain
+    * parked. Complete with a typed failure or interrupt the waiters.
+    *
     * @param effect
     *   the effect whose result will be used to complete the promise
     * @return

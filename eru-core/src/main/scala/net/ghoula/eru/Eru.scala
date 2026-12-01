@@ -390,6 +390,8 @@ object Eru {
     case _ => false
   }
 
+  private[eru] def isFatal(t: Throwable): Boolean = !NonFatal(t)
+
   /** GADT representing a stack of continuations in a flatMap chain.
     *
     * This data type maintains complete type safety by linking the output type of one function to
@@ -1726,20 +1728,22 @@ object Eru {
           TimerService.get match {
             case Some(timer) =>
               val task: Runnable = () => {
-                try {
-                  val (_, finalizers) = Eru.executeWithFinalizers(computation())
-                  finalizers.foreach(f =>
-                    try f().unsafeRunSync()
-                    catch { case _: Exception => () }
-                  )
-                } catch { case _: Throwable => () }
+                val (exit, finalizers) = Eru.executeWithFinalizers(computation())
+                Eru.Internals.mergeFinalizerDefect(exit, drainFinalizers(finalizers)) match {
+                  case Exit.Die(t) if isFatal(t) => throw t
+                  case _ => ()
+                }
               }
               val now = System.currentTimeMillis()
               val _ = timer.schedule(if epochMillis <= now then now else epochMillis, task)
               (EvalState.ApplySuccess((), cont), fins)
             case None =>
               val childId = FiberId.fresh()
-              evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+              val (childExit, childFins) = evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+              Eru.Internals.mergeFinalizerDefect(childExit, drainFinalizers(childFins)) match {
+                case Exit.Die(t) if isFatal(t) => throw t
+                case _ => ()
+              }
               (EvalState.ApplySuccess((), cont), fins)
           }
 
@@ -1747,19 +1751,21 @@ object Eru {
           TimerService.get match {
             case Some(timer) =>
               val task: Runnable = () => {
-                try {
-                  val (_, finalizers) = Eru.executeWithFinalizers(computation())
-                  finalizers.foreach(f =>
-                    try f().unsafeRunSync()
-                    catch { case _: Exception => () }
-                  )
-                } catch { case _: Throwable => () }
+                val (exit, finalizers) = Eru.executeWithFinalizers(computation())
+                Eru.Internals.mergeFinalizerDefect(exit, drainFinalizers(finalizers)) match {
+                  case Exit.Die(t) if isFatal(t) => throw t
+                  case _ => ()
+                }
               }
               val _ = timer.scheduleAfter(delayMillis, task)
               (EvalState.ApplySuccess((), cont), fins)
             case None =>
               val childId = FiberId.fresh()
-              evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+              val (childExit, childFins) = evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+              Eru.Internals.mergeFinalizerDefect(childExit, drainFinalizers(childFins)) match {
+                case Exit.Die(t) if isFatal(t) => throw t
+                case _ => ()
+              }
               (EvalState.ApplySuccess((), cont), fins)
           }
 
@@ -2007,8 +2013,16 @@ object Eru {
     private def recordDefect(current: Option[Throwable], throwable: Throwable): Option[Throwable] =
       current match {
         case Some(winner) =>
-          if (winner ne throwable) winner.addSuppressed(throwable)
-          current
+          if (isFatal(winner) && !isFatal(throwable)) {
+            if (winner ne throwable) winner.addSuppressed(throwable)
+            current
+          } else if (!isFatal(winner) && isFatal(throwable)) {
+            if (winner ne throwable) throwable.addSuppressed(winner)
+            Some(throwable)
+          } else {
+            if (winner ne throwable) winner.addSuppressed(throwable)
+            current
+          }
         case None => Some(throwable)
       }
 
@@ -2069,40 +2083,52 @@ object Eru {
       exit match {
         case Exit.Interrupt(fid, cause) =>
           val interrupted = new InterruptedWithFinalizers(fid, cause, Nil)
-          attachDefect(interrupted, defect)
-          Left(interrupted)
-        case _ =>
+          defect match {
+            case Some(t) if isFatal(t) =>
+              if (t ne interrupted) t.addSuppressed(interrupted)
+              Left(t)
+            case Some(t) =>
+              if (t ne interrupted) interrupted.addSuppressed(t)
+              Left(interrupted)
+            case None => Left(interrupted)
+          }
+        case Exit.Die(body) =>
+          defect match {
+            case Some(t) if isFatal(body) && !isFatal(t) =>
+              if (t ne body) body.addSuppressed(t)
+              Left(body)
+            case Some(t) =>
+              if (body ne t) t.addSuppressed(body)
+              Left(t)
+            case None => Left(body)
+          }
+        case Exit.Failure(error) =>
           defect match {
             case Some(t) =>
-              exit match {
-                case Exit.Die(body) if body ne t => t.addSuppressed(body)
+              error match {
+                case e: Throwable if e ne t => t.addSuppressed(e)
                 case _ => ()
               }
               Left(t)
             case None =>
-              exit match {
-                case Exit.Success(value) => Right(value)
-                case Exit.Failure(error) =>
-                  error match {
-                    case t: Throwable => Left(t)
-                    case e => Left(EruException(e))
-                  }
-                case Exit.Die(t) => Left(t)
-                case Exit.Interrupt(fid, cause) => Left(new InterruptedWithFinalizers(fid, cause, Nil))
+              error match {
+                case t: Throwable => Left(t)
+                case e => Left(EruException(e))
               }
+          }
+        case Exit.Success(value) =>
+          defect match {
+            case Some(t) => Left(t)
+            case None => Right(value)
           }
       }
 
     private def programOutcome[E, A](exit: Exit[E, A], defect: Option[Throwable]): Outcome =
-      defect match {
-        case Some(t) => Outcome.Defect(t)
-        case None =>
-          exit match {
-            case Exit.Success(_) => Outcome.Success
-            case Exit.Failure(error) => Outcome.TypedFailure(error)
-            case Exit.Die(t) => Outcome.Defect(t)
-            case Exit.Interrupt(_, cause) => Outcome.Defect(new InterruptedException(cause.toString))
-          }
+      Eru.Internals.mergeFinalizerDefect(exit, defect) match {
+        case Exit.Success(_) => Outcome.Success
+        case Exit.Failure(error) => Outcome.TypedFailure(error)
+        case Exit.Die(t) => Outcome.Defect(t)
+        case Exit.Interrupt(_, cause) => Outcome.Defect(new InterruptedException(cause.toString))
       }
 
     private def throwResult[A](result: Either[Throwable, A]): A =
@@ -2122,14 +2148,21 @@ object Eru {
         } catch {
           case interrupted: InterruptedWithFinalizers =>
             val defect = drainFinalizers(interrupted.finalizers)
-            attachDefect(interrupted, defect)
-            observer.onEvent(
-              EruEvent.ProgramEnd(
-                scope,
-                Outcome.Defect(defect.getOrElse(new InterruptedException(interrupted.cause.toString)))
-              )
-            )
-            throw interrupted
+            defect match {
+              case Some(t) if isFatal(t) =>
+                if (t ne interrupted) t.addSuppressed(interrupted)
+                observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.Defect(t)))
+                throw t
+              case _ =>
+                attachDefect(interrupted, defect)
+                observer.onEvent(
+                  EruEvent.ProgramEnd(
+                    scope,
+                    Outcome.Defect(defect.getOrElse(new InterruptedException(interrupted.cause.toString)))
+                  )
+                )
+                throw interrupted
+            }
         }
       observer.onEvent(EruEvent.ProgramEnd(scope, programOutcome(exit, defect)))
       throwResult(completeSyncResult(exit, defect))
@@ -2155,8 +2188,14 @@ object Eru {
               completeSyncResult(ir.exit, drainFinalizers(fibers.drainFinalizers(ir.finalizers)))
             } catch {
               case interrupted: InterruptedWithFinalizers =>
-                attachDefect(interrupted, drainFinalizers(fibers.drainFinalizers(interrupted.finalizers)))
-                Left(interrupted)
+                drainFinalizers(fibers.drainFinalizers(interrupted.finalizers)) match {
+                  case Some(t) if isFatal(t) =>
+                    if (t ne interrupted) t.addSuppressed(interrupted)
+                    Left(t)
+                  case defect =>
+                    attachDefect(interrupted, defect)
+                    Left(interrupted)
+                }
             }
         }
       throwResult(result)
@@ -2179,14 +2218,21 @@ object Eru {
         } catch {
           case interrupted: InterruptedWithFinalizers =>
             val defect = drainFinalizers(fibers.drainFinalizers(interrupted.finalizers))
-            attachDefect(interrupted, defect)
-            observer.onEvent(
-              EruEvent.ProgramEnd(
-                scope,
-                Outcome.Defect(defect.getOrElse(new InterruptedException(interrupted.cause.toString)))
-              )
-            )
-            Left(interrupted)
+            defect match {
+              case Some(t) if isFatal(t) =>
+                if (t ne interrupted) t.addSuppressed(interrupted)
+                observer.onEvent(EruEvent.ProgramEnd(scope, Outcome.Defect(t)))
+                Left(t)
+              case _ =>
+                attachDefect(interrupted, defect)
+                observer.onEvent(
+                  EruEvent.ProgramEnd(
+                    scope,
+                    Outcome.Defect(defect.getOrElse(new InterruptedException(interrupted.cause.toString)))
+                  )
+                )
+                Left(interrupted)
+            }
         }
       throwResult(result)
     }
@@ -2202,13 +2248,21 @@ object Eru {
       finalizerDefect match {
         case Some(winning) =>
           exit match {
-            case Exit.Die(body) if body ne winning => winning.addSuppressed(body)
+            case Exit.Die(body) if isFatal(body) && !isFatal(winning) =>
+              if (winning ne body) body.addSuppressed(winning)
+              Exit.Die(body)
+            case Exit.Die(body) =>
+              if (body ne winning) winning.addSuppressed(body)
+              Exit.Die(winning)
             case Exit.Interrupt(fid, cause) =>
               val interrupted = new InterruptedWithFinalizers(fid, cause, Nil)
               if (winning ne interrupted) winning.addSuppressed(interrupted)
-            case _ => ()
+              Exit.Die(winning)
+            case Exit.Failure(error: Throwable) =>
+              if (error ne winning) winning.addSuppressed(error)
+              Exit.Die(winning)
+            case _ => Exit.Die(winning)
           }
-          Exit.Die(winning)
         case None => exit
       }
 

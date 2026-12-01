@@ -109,6 +109,74 @@ final class DefectModelSpec extends munit.FunSuite {
     assert(thrown.getSuppressed.toList.contains(body), "the body defect must be suppressed")
   }
 
+  test("a fatal body wins over a non-fatal finalizer defect") {
+    val fatal = new TestFatal("fatal-body")
+    val finalizer = new IllegalStateException("finalizer")
+
+    val thrown: Option[TestFatal] =
+      try {
+        Eru.defect[Int](fatal).ensure(Eru.defect[Unit](finalizer)).unsafeRunSync()
+        None
+      } catch {
+        case t: TestFatal => Some(t)
+      }
+
+    assert(thrown.contains(fatal), "the fatal must escape")
+    assert(fatal.getSuppressed.toList.contains(finalizer), "the finalizer defect must be suppressed")
+  }
+
+  test("two fatal defects: the finalizer wins and the body is suppressed") {
+    val body = new TestFatal("fatal-body")
+    val finalizer = new TestFatal("fatal-finalizer")
+
+    val thrown: Option[TestFatal] =
+      try {
+        Eru.defect[Int](body).ensure(Eru.defect[Unit](finalizer)).unsafeRunSync()
+        None
+      } catch {
+        case t: TestFatal => Some(t)
+      }
+
+    assert(thrown.contains(finalizer), "the finalizer defect must win")
+    assert(finalizer.getSuppressed.toList.contains(body), "the body fatal must be suppressed")
+  }
+
+  test("a typed Throwable failure is suppressed on a finalizer defect") {
+    val body = new RuntimeException("typed-body")
+    val finalizer = new IllegalStateException("finalizer")
+
+    val thrown = intercept[IllegalStateException] {
+      Eru.fail[Throwable](body).ensure(Eru.defect[Unit](finalizer)).unsafeRunSync()
+    }
+
+    assert(thrown eq finalizer, "the finalizer defect must win")
+    assert(thrown.getSuppressed.toList.contains(body), "the typed Throwable must be suppressed")
+  }
+
+  test("sync interruption plus fatal finalizer: the fatal wins") {
+    val finalizer = new TestFatal("fatal-finalizer")
+    val program = Eru
+      .interruptibleBlocking(throw new InterruptedException("stop"))
+      .ensure(Eru.defect[Unit](finalizer))
+
+    val caught: Option[TestFatal] =
+      try {
+        program.unsafeRunSync()
+        None
+      } catch {
+        case t: TestFatal => Some(t)
+      }
+
+    assert(caught.contains(finalizer), "the fatal must escape the interruption")
+    assert(
+      finalizer.getSuppressed.exists {
+        case _: InterruptedException => true
+        case _ => false
+      },
+      "the interruption must be suppressed"
+    )
+  }
+
   test("two finalizer defects: the first in FILO order wins and the second is suppressed") {
     val inner = new IllegalStateException("inner")
     val outer = new IllegalArgumentException("outer")

@@ -154,6 +154,48 @@ final class TimerWheelSpec extends EruTestSuite {
     assertEquals(mock.scheduledCount, 0, "after must not use the wall-clock schedule path")
   }
 
+  test("Eru.at rethrows a fatal body on the timer thread") {
+    val mock = new RecordingTimerService()
+    val fatal = new TestFatal("fatal-at-body")
+
+    withMockTimer(mock) {
+      Eru.at(System.currentTimeMillis() + 60000L)(Eru.defect[Unit](fatal)).unsafeRunSync()
+
+      val caught: Option[TestFatal] =
+        try {
+          mock.fireAll()
+          None
+        } catch {
+          case t: TestFatal => Some(t)
+        }
+
+      assert(caught.contains(fatal), "the fatal must be rethrown")
+    }
+  }
+
+  test("Eru.after rethrows a fatal finalizer defect on the timer thread") {
+    val mock = new RecordingTimerService()
+    val fatal = new TestFatal("fatal-after-finalizer")
+
+    withMockTimer(mock) {
+      Eru
+        .after(java.time.Duration.ofMillis(10))(Eru.succeed(1).ensure(Eru.defect[Unit](fatal)))
+        .unsafeRunSync()
+
+      val caught: Option[TestFatal] =
+        try {
+          mock.fireAll()
+          None
+        } catch {
+          case t: TestFatal => Some(t)
+        }
+
+      assert(caught.contains(fatal), "the fatal must be rethrown")
+    }
+  }
+
+  private final class TestFatal(message: String) extends VirtualMachineError(message)
+
   test("Eru.at composes with flatMap") {
     val mock = new RecordingTimerService()
     var ran1 = false

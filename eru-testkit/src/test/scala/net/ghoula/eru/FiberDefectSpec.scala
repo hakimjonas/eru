@@ -157,12 +157,93 @@ final class FiberDefectSpec extends EruTestSuite {
     }
   }
 
-  test("zipPar gives a defect precedence over a typed failure") {
+  test("zipPar gives a defect precedence over a non-pure failure") {
     val thrown = intercept[RuntimeException](
-      Eru.defect[Int](boom).zipPar(Eru.fail("typed")).attempt.unsafeRunSync()
+      Eru.defect[Int](boom).zipPar(Eru.effect(1).flatMap(_ => Eru.fail("typed"))).attempt.unsafeRunSync()
     )
 
     assert(thrown eq boom, "the defect must win")
+  }
+
+  test("zipPar short-circuits a pure first failure") {
+    var ran = false
+    val pureFailure = new IllegalStateException("short-circuit")
+    val result = Eru.fail[Throwable](pureFailure).zipPar(Eru.effect { ran = true; 1 }).attempt.unsafeRunSync()
+
+    result match {
+      case Result.Failure(t) if t eq pureFailure => ()
+      case other => fail(s"expected Failure(pureFailure), got $other")
+    }
+    assert(!ran, "the other side must not run")
+  }
+
+  test("zipPar short-circuits a pure second failure") {
+    var ran = false
+    val pureFailure = new IllegalStateException("short-circuit")
+    val result = Eru.effect { ran = true; 1 }.zipPar(Eru.fail[Throwable](pureFailure)).attempt.unsafeRunSync()
+
+    result match {
+      case Result.Failure(t) if t eq pureFailure => ()
+      case other => fail(s"expected Failure(pureFailure), got $other")
+    }
+    assert(!ran, "the other side must not run")
+  }
+
+  test("fork fatal body plus non-fatal finalizer: the fatal wins and is rethrown on the child thread") {
+    val fatal = new TestFatal("fatal-body")
+    val finalizer = new IllegalStateException("finalizer")
+    val seen = new AtomicBoolean(false)
+    val previous = Thread.getDefaultUncaughtExceptionHandler
+
+    Thread.setDefaultUncaughtExceptionHandler((_, throwable) => if (throwable eq fatal) seen.set(true))
+    try {
+      val exit = Eru
+        .defect[Int](fatal)
+        .ensure(Eru.defect[Unit](finalizer))
+        .fork
+        .flatMap(_.await)
+        .unsafeRunSync()
+
+      exit match {
+        case Exit.Die(t) =>
+          assert(t eq fatal, "the fatal must win")
+          assert(t.getSuppressed.toList.contains(finalizer), "the finalizer defect must be suppressed")
+        case other => fail(s"expected Die, got $other")
+      }
+
+      val deadline = System.nanoTime() + 5_000_000_000L
+      while (!seen.get() && System.nanoTime() < deadline) {
+        Thread.sleep(10)
+      }
+      assert(seen.get(), "the fatal was not rethrown on the child thread")
+    } finally {
+      Thread.setDefaultUncaughtExceptionHandler(previous)
+    }
+  }
+
+  test("fork fatal finalizer plus fatal body: the finalizer wins") {
+    val body = new TestFatal("fatal-body")
+    val finalizer = new TestFatal("fatal-finalizer")
+    val previous = Thread.getDefaultUncaughtExceptionHandler
+
+    Thread.setDefaultUncaughtExceptionHandler((_, _) => ())
+    try {
+      val exit = Eru
+        .defect[Int](body)
+        .ensure(Eru.defect[Unit](finalizer))
+        .fork
+        .flatMap(_.await)
+        .unsafeRunSync()
+
+      exit match {
+        case Exit.Die(t) =>
+          assert(t eq finalizer, "the finalizer defect must win")
+          assert(t.getSuppressed.toList.contains(body), "the body fatal must be suppressed")
+        case other => fail(s"expected Die, got $other")
+      }
+    } finally {
+      Thread.setDefaultUncaughtExceptionHandler(previous)
+    }
   }
 
   test("timeoutTo does not fall back for a defect") {
@@ -180,6 +261,22 @@ final class FiberDefectSpec extends EruTestSuite {
 
     assert(thrown eq boom, "complete must not catch the defect")
     assert(!promise.isDone.eru.unsafeRunSync(), "a defect must not complete the promise")
+  }
+
+  test("Promise.complete with a defect leaves parked waiters parked until interrupted") {
+    val promise = Eru.promise[Throwable, Int].unsafeRunSync()
+    val waiter = promise.await.eru.fork.unsafeRunSync()
+
+    val thrown = intercept[RuntimeException](promise.complete(Eru.defect[Int](boom)).unsafeRunSync())
+
+    assert(thrown eq boom, "complete must not catch the defect")
+    assert(!promise.isDone.eru.unsafeRunSync(), "a defect must not complete the promise")
+
+    waiter.interrupt(InterruptCause.Cancelled()).unsafeRunSync()
+    waiter.await.unsafeRunSync() match {
+      case Exit.Interrupt(_, _) => ()
+      case other => fail(s"expected the waiter to be interrupted, got $other")
+    }
   }
 
   test("a fatal child completes the fiber with Die and is rethrown on the child thread") {
