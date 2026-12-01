@@ -79,6 +79,109 @@ final class FiberDefectSpec extends EruTestSuite {
     assert(flag.get(), "outer ensure must run")
   }
 
+  test("fork success plus finalizer defect yields Die") {
+    val finalizer = new IllegalStateException("finalizer")
+    val exit = Eru.succeed(1).ensure(Eru.defect[Unit](finalizer)).fork.flatMap(_.await).unsafeRunSync()
+
+    assertEquals(exit, Exit.Die(finalizer))
+  }
+
+  test("fork body defect plus finalizer defect: the finalizer wins and the body is suppressed") {
+    val body = new RuntimeException("body")
+    val finalizer = new IllegalStateException("finalizer")
+    val exit = Eru
+      .defect[Int](body)
+      .ensure(Eru.defect[Unit](finalizer))
+      .fork
+      .flatMap(_.await)
+      .unsafeRunSync()
+
+    exit match {
+      case Exit.Die(t) =>
+        assert(t eq finalizer, "the finalizer defect must win")
+        assert(t.getSuppressed.toList.contains(body), "the body defect must be suppressed")
+      case other => fail(s"expected Die, got $other")
+    }
+  }
+
+  test("fork two finalizer defects: the first wins and the second is suppressed") {
+    val inner = new IllegalStateException("inner")
+    val outer = new IllegalArgumentException("outer")
+    val exit = Eru
+      .succeed(1)
+      .ensure(Eru.defect[Unit](inner))
+      .ensure(Eru.defect[Unit](outer))
+      .fork
+      .flatMap(_.await)
+      .unsafeRunSync()
+
+    exit match {
+      case Exit.Die(t) =>
+        assert(t eq outer, "the outer finalizer runs first and wins")
+        assert(t.getSuppressed.toList.contains(inner), "the later finalizer defect must be suppressed")
+      case other => fail(s"expected Die, got $other")
+    }
+  }
+
+  test("race success plus finalizer defect delivers the defect") {
+    val finalizer = new IllegalStateException("finalizer")
+    val program = Eru.succeed(1).ensure(Eru.defect[Unit](finalizer)).race(slow)
+
+    val thrown = intercept[IllegalStateException](program.attempt.unsafeRunSync())
+
+    assert(thrown eq finalizer, "the finalizer defect must win")
+  }
+
+  test("fork interruption plus finalizer defect: the defect wins with the interrupt suppressed") {
+    val finalizer = new IllegalStateException("finalizer")
+    val fiber = Eru
+      .interruptibleBlocking(Thread.sleep(10_000))
+      .ensure(Eru.defect[Unit](finalizer))
+      .fork
+      .unsafeRunSync()
+
+    fiber.interrupt(InterruptCause.Cancelled()).unsafeRunSync()
+    val exit = fiber.await.unsafeRunSync()
+
+    exit match {
+      case Exit.Die(t) =>
+        assert(t eq finalizer, "the finalizer defect must win")
+        assert(
+          t.getSuppressed.exists {
+            case _: InterruptedException => true
+            case _ => false
+          },
+          "the interrupt must be suppressed"
+        )
+      case other => fail(s"expected Die, got $other")
+    }
+  }
+
+  test("zipPar gives a defect precedence over a typed failure") {
+    val thrown = intercept[RuntimeException](
+      Eru.defect[Int](boom).zipPar(Eru.fail("typed")).attempt.unsafeRunSync()
+    )
+
+    assert(thrown eq boom, "the defect must win")
+  }
+
+  test("timeoutTo does not fall back for a defect") {
+    val thrown = intercept[RuntimeException](
+      Eru.defect[Int](boom).timeoutTo(Duration.ofSeconds(1), -1).attempt.unsafeRunSync()
+    )
+
+    assert(thrown eq boom, "timeoutTo must not observe a defect")
+  }
+
+  test("Promise.complete propagates a defect instead of completing the promise") {
+    val promise = Eru.promise[Throwable, Int].unsafeRunSync()
+
+    val thrown = intercept[RuntimeException](promise.complete(Eru.defect[Int](boom)).unsafeRunSync())
+
+    assert(thrown eq boom, "complete must not catch the defect")
+    assert(!promise.isDone.eru.unsafeRunSync(), "a defect must not complete the promise")
+  }
+
   test("a fatal child completes the fiber with Die and is rethrown on the child thread") {
     val fatal = new TestFatal("fatal-child")
     val seen = new AtomicBoolean(false)

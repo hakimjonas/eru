@@ -245,20 +245,16 @@ private[eru] object RuntimeBackend {
                         Exit.Interrupt(id, cause)
                       case other => other
                     }
-                    val widened: Exit[Any, Any] = exit match {
+                    val completedExit =
+                      Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+                    parentExit = completedExit match {
                       case Exit.Success(a) => Exit.Success(a)
                       case Exit.Failure(e) => Exit.Failure(e)
                       case Exit.Die(t) => Exit.Die(t)
                       case Exit.Interrupt(i, c) => Exit.Interrupt(i, c)
                     }
-                    parentExit = widened
 
-                    finalizers.foreach { finalizer =>
-                      try finalizer().unsafeRunSync()
-                      catch case _: Exception => ()
-                    }
-
-                    UnifiedFiber.complete(fiber, exit)
+                    UnifiedFiber.complete(fiber, completedExit)
                   }
                   parentExit match {
                     case Exit.Die(t) if !NonFatal(t) => throw t
@@ -321,20 +317,16 @@ private[eru] object RuntimeBackend {
                     Exit.Interrupt(id, cause)
                   case other => other
                 }
-                val widened: Exit[Any, Any] = exit match {
+                val completedExit =
+                  Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+                parentExit = completedExit match {
                   case Exit.Success(a) => Exit.Success(a)
                   case Exit.Failure(e) => Exit.Failure(e)
                   case Exit.Die(t) => Exit.Die(t)
                   case Exit.Interrupt(i, c) => Exit.Interrupt(i, c)
                 }
-                parentExit = widened
 
-                finalizers.foreach { finalizer =>
-                  try finalizer().unsafeRunSync()
-                  catch case _: Exception => ()
-                }
-
-                UnifiedFiber.complete(fiber, exit)
+                UnifiedFiber.complete(fiber, completedExit)
               }
               parentExit match {
                 case Exit.Die(t) if !NonFatal(t) => throw t
@@ -419,11 +411,8 @@ private[eru] object RuntimeBackend {
           EruTrace.setCurrentContext(parentTrace)
 
           val (exit, finalizers) = Eru.executeWithFinalizers(fa)
-          finalizers.foreach { finalizer =>
-            try finalizer().unsafeRunSync()
-            catch case _: Exception => ()
-          }
-          exit match {
+          val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+          completedExit match {
             case Exit.Success(a) =>
               trySet(() => Eru.succeed(Left(a)), () => rightThreadRef.get().foreach(_.interrupt()))
             case Exit.Failure(e1) =>
@@ -450,11 +439,8 @@ private[eru] object RuntimeBackend {
           EruTrace.setCurrentContext(parentTrace)
 
           val (exit, finalizers) = Eru.executeWithFinalizers(fb)
-          finalizers.foreach { finalizer =>
-            try finalizer().unsafeRunSync()
-            catch case _: Exception => ()
-          }
-          exit match {
+          val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+          completedExit match {
             case Exit.Success(b) =>
               trySet(() => Eru.succeed(Right(b)), () => leftThreadRef.get().foreach(_.interrupt()))
             case Exit.Failure(e2) =>
@@ -565,12 +551,8 @@ private[eru] object RuntimeBackend {
 
           val (exit, finalizers) = Eru.executeWithFinalizers(fa)
 
-          finalizers.foreach { finalizer =>
-            try finalizer().unsafeRunSync()
-            catch case _: Exception => ()
-          }
-
-          UnifiedFiber.complete(fiber, exit)
+          val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+          UnifiedFiber.complete(fiber, completedExit)
         }
 
         fiber: Fiber[E, A]

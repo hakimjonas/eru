@@ -120,6 +120,20 @@ class EruObserverSpec extends munit.FunSuite {
     }
   }
 
+  test("a typed Throwable failure emits ProgramEnd TypedFailure") {
+    val obs = new CollectingObserver
+    val ex = new RuntimeException("boom")
+
+    intercept[RuntimeException](Eru.effect[Int](throw ex).unsafeRunSyncWith(obs))
+
+    obs.events match {
+      case EruEvent.ProgramStart(scope) :: EruEvent.ProgramEnd(scope2, Outcome.TypedFailure(t)) :: Nil =>
+        assertEquals(scope2, scope)
+        assertEquals(t, ex)
+      case other => fail(s"Expected TypedFailure, got $other")
+    }
+  }
+
   /** Validates that ProgramEnd is emitted after finalizers are drained.
     *
     * Tests that observer events maintain correct ordering with finalizer execution, ensuring

@@ -245,30 +245,28 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
       } yield (a, b)
     } else if (Eru.isPureValue(fa)) {
       for {
-        a <- fa
         fiberB <- fork(fb)
         exitB <- fiberB.await
-        b <- exitB match {
-          case Exit.Success(value) => Eru.succeed(value)
-          case Exit.Failure(error) => Eru.fail(error)
+        result <- exitB match {
           case Exit.Die(t) => Eru.defect(t)
+          case Exit.Success(value) => fa.map(a => (a, value))
+          case Exit.Failure(error) => fa.flatMap(_ => Eru.fail(error))
           case Exit.Interrupt(_, _) =>
-            Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") }
+            fa.flatMap(_ => Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") })
         }
-      } yield (a, b)
+      } yield result
     } else if (Eru.isPureValue(fb)) {
       for {
         fiberA <- fork(fa)
-        b <- fb
         exitA <- fiberA.await
-        a <- exitA match {
-          case Exit.Success(value) => Eru.succeed(value)
-          case Exit.Failure(error) => Eru.fail(error)
+        result <- exitA match {
           case Exit.Die(t) => Eru.defect(t)
+          case Exit.Success(value) => fb.map(b => (value, b))
+          case Exit.Failure(error) => fb.flatMap(_ => Eru.fail(error))
           case Exit.Interrupt(_, _) =>
-            Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") }
+            fb.flatMap(_ => Eru.interruptibleBlocking { throw new InterruptedException("ZipPar: fiber interrupted") })
         }
-      } yield (a, b)
+      } yield result
     } else {
       for {
         fiberA <- fork(fa)

@@ -136,7 +136,8 @@ object Promise {
     private def exitToEither(exit: Exit[E, A]): Either[E, A] = exit match {
       case Exit.Success(value) => Right(value)
       case Exit.Failure(error) => Left(error)
-      case Exit.Die(_) | Exit.Interrupt(_, _) =>
+      case Exit.Die(t) => throw t
+      case Exit.Interrupt(_, _) =>
         throw new IllegalStateException("Promise completed with unexpected exit type")
     }
 
@@ -179,6 +180,8 @@ object Promise {
           Eru.succeed(value)
         case CompletedFailure(Exit.Failure(error)) =>
           Eru.fail(error)
+        case CompletedFailure(Exit.Die(t)) =>
+          throw t
         case CompletedFailure(exit) =>
           throw new IllegalStateException(s"Promise completed with unexpected exit type: $exit")
         case Pending(_) =>
