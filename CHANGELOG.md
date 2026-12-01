@@ -32,6 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Race/timeout Throwable delivery** — a race participant's typed `Throwable` now fails the race
   through the error channel, so `attempt`, `mapError`, `recover`, and `ensure` observe it.
+- **Promise defect completion** — `Promise.complete` with a defect completes the promise, wakes the
+  waiters, and defects the caller; `await` defects and `poll` retains `Exit.Die`.
+- **Fire-and-forget defects** — `At`/`After` rethrow a fatal on the timer thread and report a
+  non-fatal defect to the JVM uncaught-exception handler.
+- **`forkBatch` fatal defects** — a winning fatal is rethrown on the child thread, matching `fork`.
 - **Fatal race participants** — a fatal error in a race participant now releases the race latch
   and is rethrown on the caller instead of hanging or letting the other participant or the timeout
   win. A fatal that arrives after the other participant has already won is not surfaced.

@@ -173,6 +173,8 @@ Constructors and scheduling primitives live on the `Eru` companion and are avail
 Eru.ref[A](initial: A): Eru[Nothing, Ref[A]]
 Eru.deferred[A]: Eru[Nothing, Deferred[A]]
 Eru.promise[E, A]: Eru[Nothing, Promise[E, A]]
+// Promise defect completion: complete(Eru.defect(t)) stores Exit.Die(t), wakes waiters, and
+// defects the caller; await then defects and poll returns Some(Die(t)).
 Eru.semaphore(n: Long): Eru[Nothing, Semaphore]
 Eru.queue[A](capacity: Int): Eru[Nothing, Queue[A]]
 Eru.unboundedQueue[A]: Eru[Nothing, Queue[A]]
@@ -189,6 +191,8 @@ KeyedSemaphore.make[K](permitsPerKey: Long): Eru[Nothing, KeyedSemaphore[K]]  //
 // Timer primitives (hashed timer wheel)
 Eru.at[E, A](epochMillis: Long)(effect: => Eru[E, A]): Eru[Nothing, Unit]  // Fire-and-forget at absolute time
 Eru.after[E, A](delay: java.time.Duration)(effect: => Eru[E, A]): Eru[Nothing, Unit] // Fire-and-forget after delay
+// A fatal defect is rethrown on the timer thread; a non-fatal defect goes to the JVM
+// uncaught-exception handler.
 ```
 
 

@@ -39,9 +39,11 @@ trait Promise[E, A] {
 
   /** Completes this `Promise` with the result of another effect if it has not been completed yet.
     *
-    * A defect in `effect` is not a typed failure. It aborts the completion before the promise
-    * transitions: the defect is rethrown, the promise stays pending, and any parked waiters remain
-    * parked. Complete with a typed failure or interrupt the waiters.
+    * The effect runs in a child fiber, so its finalizers run there. A defect in `effect` completes
+    * the promise with `Exit.Die`, wakes the waiters, and defects the caller. A typed success or
+    * failure completes the promise and yields `true` if this invocation was the first completion. A
+    * defect completion defects the caller even if the promise was already completed; the stored
+    * state remains the first completion.
     *
     * @param effect
     *   the effect whose result will be used to complete the promise
@@ -49,10 +51,7 @@ trait Promise[E, A] {
     *   an effect that yields `true` if this invocation completed the promise, or `false` if it was
     *   already completed
     */
-  def complete(effect: Eru[E, A]): Immediate[Nothing, Boolean] = new Immediate(effect.attempt.flatMap {
-    case Result.Success(value) => succeed(value).eru
-    case Result.Failure(error) => fail(error).eru
-  })
+  def complete(effect: Eru[E, A]): Immediate[Nothing, Boolean]
 
   /** Awaits completion, returning the result when available.
     *
@@ -104,13 +103,13 @@ object Promise {
   private sealed trait PromiseState[E, A] {
     def isCompleted: Boolean
     def result: Option[Exit[E, A]]
-    def waiters: List[Either[E, A] => Unit]
+    def waiters: List[() => Unit]
   }
 
   private object PromiseState {
 
-    /** An empty promise with no result and potentially waiting callbacks. */
-    case class Pending[E, A](waiters: List[Either[E, A] => Unit]) extends PromiseState[E, A] {
+    /** An empty promise with no result and potentially waiting latch releases. */
+    case class Pending[E, A](waiters: List[() => Unit]) extends PromiseState[E, A] {
       def isCompleted: Boolean = false
       def result: Option[Exit[E, A]] = None
     }
@@ -119,14 +118,14 @@ object Promise {
     case class CompletedSuccess[E, A](value: A) extends PromiseState[E, A] {
       def isCompleted: Boolean = true
       def result: Option[Exit[E, A]] = Some(Exit.Success(value))
-      def waiters: List[Either[E, A] => Unit] = Nil
+      def waiters: List[() => Unit] = Nil
     }
 
     /** A promise completed with a failure, storing the full Exit for error cases. */
     case class CompletedFailure[E, A](exit: Exit[E, A]) extends PromiseState[E, A] {
       def isCompleted: Boolean = true
       def result: Option[Exit[E, A]] = Some(exit)
-      def waiters: List[Either[E, A] => Unit] = Nil
+      def waiters: List[() => Unit] = Nil
     }
 
     def empty[E, A]: PromiseState[E, A] = Pending(Nil)
@@ -136,14 +135,16 @@ object Promise {
       extends Promise[E, A] {
     import PromiseState.*
 
-    /** Helper to convert Exit to Either for callbacks. */
-    private def exitToEither(exit: Exit[E, A]): Either[E, A] = exit match {
-      case Exit.Success(value) => Right(value)
-      case Exit.Failure(error) => Left(error)
-      case Exit.Die(t) => throw t
-      case Exit.Interrupt(_, _) =>
-        throw new IllegalStateException("Promise completed with unexpected exit type")
-    }
+    private def stateToEru(state: PromiseState[E, A]): Eru[E, A] =
+      state.result match {
+        case Some(Exit.Success(value)) => Eru.succeed(value)
+        case Some(Exit.Failure(error)) => Eru.fail(error)
+        case Some(Exit.Die(t)) => Eru.defect(t)
+        case Some(Exit.Interrupt(fid, cause)) =>
+          Eru.interruptibleBlocking { throw new InterruptedWithFinalizers(fid, cause, Nil) }
+        case None =>
+          Eru.defect(new IllegalStateException("Promise await observed a pending state after registration"))
+      }
 
     /** Attempts to complete the promise and notifies waiters if successful. */
     private def attemptComplete(exit: Exit[E, A]): Eru[Nothing, Boolean] = {
@@ -159,9 +160,8 @@ object Promise {
           (completed, (false, Nil))
       }.flatMap { case (wasCompleted, waitersToNotify) =>
         if (wasCompleted && waitersToNotify.nonEmpty) {
-          val result = exitToEither(exit)
           Eru.effectTotal {
-            waitersToNotify.foreach(_(result))
+            waitersToNotify.foreach(release => release())
             true
           }
         } else {
@@ -174,53 +174,47 @@ object Promise {
 
     def fail(error: E): Immediate[Nothing, Boolean] = new Immediate(attemptComplete(Exit.Failure(error)))
 
+    def complete(effect: Eru[E, A]): Immediate[Nothing, Boolean] =
+      new Immediate(
+        runtime
+          .fork(effect)
+          .flatMap(_.await)
+          .flatMap { exit =>
+            attemptComplete(exit).flatMap { completed =>
+              exit match {
+                case Exit.Die(t) => Eru.defect(t)
+                case _ => Eru.succeed(completed)
+              }
+            }
+          }
+      )
+
     def isDone: Immediate[Nothing, Boolean] = new Immediate(stateRef.get.map(_.isCompleted))
 
     def poll: Immediate[Nothing, Option[Exit[E, A]]] = new Immediate(stateRef.get.map(_.result))
 
     def await: Suspending[E, A] = new Suspending({
       stateRef.get.flatMap {
-        case CompletedSuccess(value) =>
-          Eru.succeed(value)
-        case CompletedFailure(Exit.Failure(error)) =>
-          Eru.fail(error)
-        case CompletedFailure(Exit.Die(t)) =>
-          throw t
-        case CompletedFailure(exit) =>
-          throw new IllegalStateException(s"Promise completed with unexpected exit type: $exit")
         case Pending(_) =>
-          runtime
-            .suspend[Nothing, Either[E, A]] { callback =>
-              val wrappedCallback: Either[E, A] => Unit = (result: Either[E, A]) => callback(Right(result))
+          val latch = new java.util.concurrent.CountDownLatch(1)
+          val release: () => Unit = () => latch.countDown()
 
-              val registerCallback = stateRef.modify {
-                case Pending(waiters) =>
-                  (Pending(wrappedCallback :: waiters), None)
-                case completed @ CompletedSuccess(value) =>
-                  (completed, Some(Right(value)))
-                case completed @ CompletedFailure(exit) =>
-                  (completed, Some(exitToEither(exit)))
+          stateRef.modify {
+            case Pending(waiters) =>
+              (Pending(release :: waiters), None)
+            case completed =>
+              (completed, Some(completed))
+          }.flatMap {
+            case Some(completed) => stateToEru(completed)
+            case None =>
+              Eru.interruptibleBlocking {
+                latch.await()
+                ()
               }
-
-              registerCallback.flatMap {
-                case Some(result) =>
-                  Eru.effectTotal {
-                    wrappedCallback(result)
-                  }
-                case None =>
-                  Eru.unit
-              }
-            }
-            .attempt
-            .flatMap {
-              case Result.Success(either) =>
-                either match {
-                  case Left(error) => Eru.fail(error)
-                  case Right(value) => Eru.succeed(value)
-                }
-              case Result.Failure(_) =>
-                throw new IllegalStateException("Promise await encountered unexpected error")
-            }
+                .flatMap(_ => stateRef.get)
+                .flatMap(stateToEru)
+          }
+        case completed => stateToEru(completed)
       }
     })
   }

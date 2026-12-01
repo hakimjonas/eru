@@ -1,5 +1,7 @@
 package net.ghoula.eru
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 import net.ghoula.eru.prelude.*
 import net.ghoula.eru.test.EruTestSuite
 
@@ -191,6 +193,44 @@ final class TimerWheelSpec extends EruTestSuite {
         }
 
       assert(caught.contains(fatal), "the fatal must be rethrown")
+    }
+  }
+
+  test("Eru.at reports a non-fatal body defect to the uncaught handler") {
+    val mock = new RecordingTimerService()
+    val defect = new IllegalStateException("non-fatal-at")
+    val seen = new AtomicBoolean(false)
+    val previous = Thread.getDefaultUncaughtExceptionHandler
+
+    Thread.setDefaultUncaughtExceptionHandler((_, t) => if (t eq defect) seen.set(true))
+    try {
+      withMockTimer(mock) {
+        Eru.at(System.currentTimeMillis() + 60000L)(Eru.defect[Unit](defect)).unsafeRunSync()
+        mock.fireAll()
+      }
+      assert(seen.get(), "the non-fatal defect must reach the uncaught handler")
+    } finally {
+      Thread.setDefaultUncaughtExceptionHandler(previous)
+    }
+  }
+
+  test("Eru.after reports a non-fatal finalizer defect to the uncaught handler") {
+    val mock = new RecordingTimerService()
+    val defect = new IllegalStateException("non-fatal-after")
+    val seen = new AtomicBoolean(false)
+    val previous = Thread.getDefaultUncaughtExceptionHandler
+
+    Thread.setDefaultUncaughtExceptionHandler((_, t) => if (t eq defect) seen.set(true))
+    try {
+      withMockTimer(mock) {
+        Eru
+          .after(java.time.Duration.ofMillis(10))(Eru.succeed(1).ensure(Eru.defect[Unit](defect)))
+          .unsafeRunSync()
+        mock.fireAll()
+      }
+      assert(seen.get(), "the non-fatal finalizer defect must reach the uncaught handler")
+    } finally {
+      Thread.setDefaultUncaughtExceptionHandler(previous)
     }
   }
 

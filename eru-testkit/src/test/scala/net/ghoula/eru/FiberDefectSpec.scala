@@ -254,28 +254,87 @@ final class FiberDefectSpec extends EruTestSuite {
     assert(thrown eq boom, "timeoutTo must not observe a defect")
   }
 
-  test("Promise.complete propagates a defect instead of completing the promise") {
-    val promise = Eru.promise[Throwable, Int].unsafeRunSync()
-
-    val thrown = intercept[RuntimeException](promise.complete(Eru.defect[Int](boom)).unsafeRunSync())
-
-    assert(thrown eq boom, "complete must not catch the defect")
-    assert(!promise.isDone.eru.unsafeRunSync(), "a defect must not complete the promise")
-  }
-
-  test("Promise.complete with a defect leaves parked waiters parked until interrupted") {
+  test("Promise defect completion completes, wakes a waiter, and defects caller and waiter") {
     val promise = Eru.promise[Throwable, Int].unsafeRunSync()
     val waiter = promise.await.eru.fork.unsafeRunSync()
 
     val thrown = intercept[RuntimeException](promise.complete(Eru.defect[Int](boom)).unsafeRunSync())
 
-    assert(thrown eq boom, "complete must not catch the defect")
-    assert(!promise.isDone.eru.unsafeRunSync(), "a defect must not complete the promise")
-
-    waiter.interrupt(InterruptCause.Cancelled()).unsafeRunSync()
+    assert(thrown eq boom, "the complete caller must see the defect")
+    assert(promise.isDone.eru.unsafeRunSync(), "a defect must complete the promise")
+    promise.poll.eru.unsafeRunSync() match {
+      case Some(Exit.Die(t)) => assert(t eq boom, "poll must retain the defect")
+      case other => fail(s"expected Some(Die), got $other")
+    }
     waiter.await.unsafeRunSync() match {
-      case Exit.Interrupt(_, _) => ()
-      case other => fail(s"expected the waiter to be interrupted, got $other")
+      case Exit.Die(t) => assert(t eq boom, "the waiter must see the defect")
+      case other => fail(s"expected the waiter to defect, got $other")
+    }
+  }
+
+  test("a second await on a defect-completed Promise defects") {
+    val promise = Eru.promise[Throwable, Int].unsafeRunSync()
+    val thrown = intercept[RuntimeException](promise.complete(Eru.defect[Int](boom)).unsafeRunSync())
+    assert(thrown eq boom, "the complete caller must see the defect")
+
+    val second = intercept[RuntimeException](promise.await.eru.unsafeRunSync())
+    assert(second eq boom, "a second await must see the defect")
+  }
+
+  test("defect completion of an already-completed Promise defects the caller and keeps the state") {
+    val promise = Eru.promise[Throwable, Int].unsafeRunSync()
+    promise.succeed(1).eru.unsafeRunSync()
+
+    assertEquals(promise.complete(Eru.succeed(2)).eru.unsafeRunSync(), false)
+
+    val thrown = intercept[RuntimeException](promise.complete(Eru.defect[Int](boom)).unsafeRunSync())
+    assert(thrown eq boom, "the caller must see the defect even when already completed")
+    promise.poll.eru.unsafeRunSync() match {
+      case Some(Exit.Success(1)) => ()
+      case other => fail(s"expected the first completion to be retained, got $other")
+    }
+  }
+
+  test("forkBatch completes with Die and rethrows a fatal on the child thread") {
+    val fatal = new TestFatal("fatal-batch")
+    val seen = new AtomicBoolean(false)
+    val previous = Thread.getDefaultUncaughtExceptionHandler
+
+    Thread.setDefaultUncaughtExceptionHandler((_, throwable) => if (throwable eq fatal) seen.set(true))
+    try {
+      val fiber = RuntimeBackend.forkBatch(List(Eru.defect[Int](fatal))).unsafeRunSync().head
+      assertEquals(fiber.await.unsafeRunSync(), Exit.Die(fatal))
+
+      val deadline = System.nanoTime() + 5_000_000_000L
+      while (!seen.get() && System.nanoTime() < deadline) {
+        Thread.sleep(10)
+      }
+      assert(seen.get(), "the fatal was not rethrown on the forkBatch child thread")
+    } finally {
+      Thread.setDefaultUncaughtExceptionHandler(previous)
+    }
+  }
+
+  test("forkBatch merges a fatal finalizer defect and rethrows it") {
+    val fatal = new TestFatal("fatal-batch-finalizer")
+    val seen = new AtomicBoolean(false)
+    val previous = Thread.getDefaultUncaughtExceptionHandler
+
+    Thread.setDefaultUncaughtExceptionHandler((_, throwable) => if (throwable eq fatal) seen.set(true))
+    try {
+      val fiber = RuntimeBackend
+        .forkBatch(List(Eru.succeed(1).ensure(Eru.defect[Unit](fatal))))
+        .unsafeRunSync()
+        .head
+      assertEquals(fiber.await.unsafeRunSync(), Exit.Die(fatal))
+
+      val deadline = System.nanoTime() + 5_000_000_000L
+      while (!seen.get() && System.nanoTime() < deadline) {
+        Thread.sleep(10)
+      }
+      assert(seen.get(), "the fatal finalizer defect was not rethrown on the forkBatch child thread")
+    } finally {
+      Thread.setDefaultUncaughtExceptionHandler(previous)
     }
   }
 

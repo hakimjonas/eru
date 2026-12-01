@@ -1401,6 +1401,17 @@ object Eru {
         case Exit.Interrupt(fid, cause) => throw new InterruptedWithFinalizers(fid, cause, fins)
       }
 
+    private def reportDefectOnTimerThread(t: Throwable): Unit = {
+      val thread = Thread.currentThread()
+      if (isFatal(t)) throw t
+      else
+        Option(Thread.getDefaultUncaughtExceptionHandler)
+          .orElse(Option(thread.getUncaughtExceptionHandler)) match {
+          case Some(handler) => handler.uncaughtException(thread, t)
+          case None => throw t
+        }
+    }
+
     /** Sub-evaluate source inside an Ensure node, handling InterruptedWithFinalizers. */
     private def evalWithEnsure[E, A](
       source: Eru[E, A],
@@ -1728,10 +1739,14 @@ object Eru {
           TimerService.get match {
             case Some(timer) =>
               val task: Runnable = () => {
-                val (exit, finalizers) = Eru.executeWithFinalizers(computation())
-                Eru.Internals.mergeFinalizerDefect(exit, drainFinalizers(finalizers)) match {
-                  case Exit.Die(t) if isFatal(t) => throw t
-                  case _ => ()
+                try {
+                  val (exit, finalizers) = Eru.executeWithFinalizers(computation())
+                  Eru.Internals.mergeFinalizerDefect(exit, drainFinalizers(finalizers)) match {
+                    case Exit.Die(t) => reportDefectOnTimerThread(t)
+                    case _ => ()
+                  }
+                } catch {
+                  case t: Throwable => reportDefectOnTimerThread(t)
                 }
               }
               val now = System.currentTimeMillis()
@@ -1739,10 +1754,14 @@ object Eru {
               (EvalState.ApplySuccess((), cont), fins)
             case None =>
               val childId = FiberId.fresh()
-              val (childExit, childFins) = evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
-              Eru.Internals.mergeFinalizerDefect(childExit, drainFinalizers(childFins)) match {
-                case Exit.Die(t) if isFatal(t) => throw t
-                case _ => ()
+              try {
+                val (childExit, childFins) = evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+                Eru.Internals.mergeFinalizerDefect(childExit, drainFinalizers(childFins)) match {
+                  case Exit.Die(t) => reportDefectOnTimerThread(t)
+                  case _ => ()
+                }
+              } catch {
+                case t: Throwable => reportDefectOnTimerThread(t)
               }
               (EvalState.ApplySuccess((), cont), fins)
           }
@@ -1751,20 +1770,28 @@ object Eru {
           TimerService.get match {
             case Some(timer) =>
               val task: Runnable = () => {
-                val (exit, finalizers) = Eru.executeWithFinalizers(computation())
-                Eru.Internals.mergeFinalizerDefect(exit, drainFinalizers(finalizers)) match {
-                  case Exit.Die(t) if isFatal(t) => throw t
-                  case _ => ()
+                try {
+                  val (exit, finalizers) = Eru.executeWithFinalizers(computation())
+                  Eru.Internals.mergeFinalizerDefect(exit, drainFinalizers(finalizers)) match {
+                    case Exit.Die(t) => reportDefectOnTimerThread(t)
+                    case _ => ()
+                  }
+                } catch {
+                  case t: Throwable => reportDefectOnTimerThread(t)
                 }
               }
               val _ = timer.scheduleAfter(delayMillis, task)
               (EvalState.ApplySuccess((), cont), fins)
             case None =>
               val childId = FiberId.fresh()
-              val (childExit, childFins) = evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
-              Eru.Internals.mergeFinalizerDefect(childExit, drainFinalizers(childFins)) match {
-                case Exit.Die(t) if isFatal(t) => throw t
-                case _ => ()
+              try {
+                val (childExit, childFins) = evalSub(computation(), Nil, hooks, Some(childId), outstandingFibers)
+                Eru.Internals.mergeFinalizerDefect(childExit, drainFinalizers(childFins)) match {
+                  case Exit.Die(t) => reportDefectOnTimerThread(t)
+                  case _ => ()
+                }
+              } catch {
+                case t: Throwable => reportDefectOnTimerThread(t)
               }
               (EvalState.ApplySuccess((), cont), fins)
           }
@@ -1924,49 +1951,7 @@ object Eru {
           }
 
         case EvalState.ApplyFailure(error, cont) =>
-          cont match {
-            case _: Continuation.End[?] =>
-              InterpreterResult(Exit.Failure(error), fins)
-
-            case Continuation.Step(_, next) =>
-              runFiberSafe(EvalState.ApplyFailure(error, next), fins, hooks, currentFiberId, outstandingFibers)
-
-            case Continuation.Compose(first, g) =>
-              runFiberSafe(
-                EvalState.ApplyFailure(error, Continuation.ComposeK(first, Continuation.Step(g, Continuation.End()))),
-                fins,
-                hooks,
-                currentFiberId,
-                outstandingFibers
-              )
-
-            case Continuation.ComposeK(first, second) =>
-              first match {
-                case _: Continuation.End[?] =>
-                  runFiberSafe(EvalState.ApplyFailure(error, second), fins, hooks, currentFiberId, outstandingFibers)
-
-                case Continuation.Step(_, _) =>
-                  runFiberSafe(EvalState.ApplyFailure(error, second), fins, hooks, currentFiberId, outstandingFibers)
-
-                case Continuation.Compose(inner, g) =>
-                  runFiberSafe(
-                    EvalState.ApplyFailure(error, Continuation.ComposeK(inner, Continuation.Step(g, second))),
-                    fins,
-                    hooks,
-                    currentFiberId,
-                    outstandingFibers
-                  )
-
-                case Continuation.ComposeK(f1, f2) =>
-                  runFiberSafe(
-                    EvalState.ApplyFailure(error, Continuation.ComposeK(f1, Continuation.ComposeK(f2, second))),
-                    fins,
-                    hooks,
-                    currentFiberId,
-                    outstandingFibers
-                  )
-              }
-          }
+          stepApplyFailure(error, cont, fins)
 
         case EvalState.ApplyDefect(t, cont) =>
           stepApplyDefect(t, cont, fins)
@@ -2002,6 +1987,38 @@ object Eru {
 
             case Continuation.ComposeK(f1, f2) =>
               stepApplyDefect(t, Continuation.ComposeK(f1, Continuation.ComposeK(f2, second)), fins)
+          }
+      }
+
+    @tailrec
+    private def stepApplyFailure[E, A](
+      error: E,
+      cont: Continuation[E, ?, A],
+      fins: List[Finalizer]
+    ): InterpreterResult[E, A] =
+      cont match {
+        case _: Continuation.End[?] =>
+          InterpreterResult(Exit.Failure(error), fins)
+
+        case Continuation.Step(_, next) =>
+          stepApplyFailure(error, next, fins)
+
+        case Continuation.Compose(first, g) =>
+          stepApplyFailure(error, Continuation.ComposeK(first, Continuation.Step(g, Continuation.End())), fins)
+
+        case Continuation.ComposeK(first, second) =>
+          first match {
+            case _: Continuation.End[?] =>
+              stepApplyFailure(error, second, fins)
+
+            case Continuation.Step(_, _) =>
+              stepApplyFailure(error, second, fins)
+
+            case Continuation.Compose(inner, g) =>
+              stepApplyFailure(error, Continuation.ComposeK(inner, Continuation.Step(g, second)), fins)
+
+            case Continuation.ComposeK(f1, f2) =>
+              stepApplyFailure(error, Continuation.ComposeK(f1, Continuation.ComposeK(f2, second)), fins)
           }
       }
 

@@ -36,7 +36,9 @@ The interpreter gets a `Defect` node and an `ApplyDefect` state. The state walks
 stack like `ApplyFailure` and skips the `flatMap` functions, so finalizers registered by `Ensure`
 still run. `Attempt`, `MapError`, and `RecoverWith` propagate the defect without handling it.
 `runFast` returns `Exit` and turns a throw from its supported steps into `Exit.Die` without falling
-back to the slow path.
+back to the slow path. The `ApplyFailure` and `ApplyDefect` continuation walks live in the cold
+`stepApplyFailure` and `stepApplyDefect` methods; `runFiberSafe` compiles to 1,947 bytes, close to
+the 1,743-byte baseline.
 
 `executeWithFinalizers` returns the interpreter's `Exit` unchanged. `Result.toExit` maps
 `Failure(error)` to `Exit.Failure(error)` for every error, including `Throwable`. `runExit` returns
@@ -77,11 +79,14 @@ thread after the structured scope unwinds.
 - `zipPar` preserves its documented pure-failure short-circuit: when one side is a pure `Fail`, the
   other side is not executed, so a defect on the unrun side is not observed. In the concurrent
   branch a defect wins over a typed failure.
-- `At`/`After` scheduled tasks use the shared drain and rethrow a fatal defect on the timer thread.
-  A non-fatal defect in a fire-and-forget scheduled task is discarded.
-- `Promise.complete` aborts on a defect: the promise stays pending and parked waiters remain
-  parked. Callers must complete with a typed failure or interrupt the waiters. Defect completion
-  needs a suspension-channel change and is deferred to its own change.
+- `At`/`After` scheduled tasks use the shared drain. A fatal defect is rethrown on the timer
+  thread; a non-fatal defect is reported to the JVM uncaught-exception handler. Non-fatal
+  fire-and-forget defects are not discarded.
+- `Promise.complete` with a defect completes the promise with `Exit.Die`, wakes the waiters, and
+  defects the caller. `await` on a defect-completed promise defects, and `poll` returns
+  `Some(Die(t))`. The effect runs in a child fiber, so its finalizers run there.
+- `forkBatch` completes each fiber with the merged exit and rethrows a winning fatal on the child
+  thread, matching `fork`.
 - `raceAll(Nil)` raises `IllegalArgumentException` as a typed `Throwable` failure, not a defect.
   The empty-list guard is part of the typed API and is observable through `attempt`.
 - A fatal defect is rethrown on the child thread by `fork` when it is the winning defect. A fatal

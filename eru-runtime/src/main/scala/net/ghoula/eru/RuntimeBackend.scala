@@ -553,6 +553,10 @@ private[eru] object RuntimeBackend {
 
           val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
           UnifiedFiber.complete(fiber, completedExit)
+          completedExit match {
+            case Exit.Die(t) if !NonFatal(t) => throw t
+            case _ => ()
+          }
         }
 
         fiber: Fiber[E, A]
