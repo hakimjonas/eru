@@ -358,6 +358,13 @@ private[eru] object RuntimeBackend {
 
   /** Races two computations, returning the result of whichever completes first.
     *
+    * A participant's typed error, including a `Throwable`, fails the race through the returned
+    * effect's error channel and is observed by `attempt`, `mapError`, and `ensure`; a `Throwable`
+    * crossing a fiber boundary is still `Exit.Die` under `Result.toExit`.
+    *
+    * A fatal error in a participant releases the race's latch and is rethrown on the caller. A
+    * fatal that arrives after the other participant has already won is not surfaced.
+    *
     * Race threads re-set the parent scope, timer, and trace context captured on the caller thread
     * (virtual threads do not inherit ThreadLocal values). An interrupted participant resolves the
     * race with an interruption outcome; without this, a race where both sides are interrupted never
@@ -394,54 +401,64 @@ private[eru] object RuntimeBackend {
         }
 
       val runLeft: Runnable = () => {
-        leftThreadRef.set(Some(Thread.currentThread()))
-        StructuredConcurrency.setCurrentScope(parentScope)
-        TimerService.setCurrent(parentTimer)
-        EruTrace.setCurrentContext(parentTrace)
+        try {
+          leftThreadRef.set(Some(Thread.currentThread()))
+          StructuredConcurrency.setCurrentScope(parentScope)
+          TimerService.setCurrent(parentTimer)
+          EruTrace.setCurrentContext(parentTrace)
 
-        val (exit, finalizers) = Eru.executeWithFinalizers(fa)
-        finalizers.foreach { finalizer =>
-          try finalizer().unsafeRunSync()
-          catch case _: Exception => ()
-        }
-        exit match {
-          case Exit.Success(a) =>
-            trySet(() => Eru.succeed(Left(a)), () => rightThreadRef.get().foreach(_.interrupt()))
-          case Exit.Failure(e1) =>
-            trySet(() => Eru.fail(e1), () => rightThreadRef.get().foreach(_.interrupt()))
-          case Exit.Die(t) =>
+          val (exit, finalizers) = Eru.executeWithFinalizers(fa)
+          finalizers.foreach { finalizer =>
+            try finalizer().unsafeRunSync()
+            catch case _: Exception => ()
+          }
+          exit match {
+            case Exit.Success(a) =>
+              trySet(() => Eru.succeed(Left(a)), () => rightThreadRef.get().foreach(_.interrupt()))
+            case Exit.Failure(e1) =>
+              trySet(() => Eru.fail(e1), () => rightThreadRef.get().foreach(_.interrupt()))
+            case Exit.Die(t) =>
+              trySet(() => Eru.fail(t), () => rightThreadRef.get().foreach(_.interrupt()))
+            case Exit.Interrupt(_, _) =>
+              trySet(
+                () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
+                () => rightThreadRef.get().foreach(_.interrupt())
+              )
+          }
+        } catch {
+          case t: Throwable =>
             trySet(() => Eru.effectTotal(throw t), () => rightThreadRef.get().foreach(_.interrupt()))
-          case Exit.Interrupt(_, _) =>
-            trySet(
-              () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
-              () => rightThreadRef.get().foreach(_.interrupt())
-            )
         }
       }
 
       val runRight: Runnable = () => {
-        rightThreadRef.set(Some(Thread.currentThread()))
-        StructuredConcurrency.setCurrentScope(parentScope)
-        TimerService.setCurrent(parentTimer)
-        EruTrace.setCurrentContext(parentTrace)
+        try {
+          rightThreadRef.set(Some(Thread.currentThread()))
+          StructuredConcurrency.setCurrentScope(parentScope)
+          TimerService.setCurrent(parentTimer)
+          EruTrace.setCurrentContext(parentTrace)
 
-        val (exit, finalizers) = Eru.executeWithFinalizers(fb)
-        finalizers.foreach { finalizer =>
-          try finalizer().unsafeRunSync()
-          catch case _: Exception => ()
-        }
-        exit match {
-          case Exit.Success(b) =>
-            trySet(() => Eru.succeed(Right(b)), () => leftThreadRef.get().foreach(_.interrupt()))
-          case Exit.Failure(e2) =>
-            trySet(() => Eru.fail(e2), () => leftThreadRef.get().foreach(_.interrupt()))
-          case Exit.Die(t) =>
+          val (exit, finalizers) = Eru.executeWithFinalizers(fb)
+          finalizers.foreach { finalizer =>
+            try finalizer().unsafeRunSync()
+            catch case _: Exception => ()
+          }
+          exit match {
+            case Exit.Success(b) =>
+              trySet(() => Eru.succeed(Right(b)), () => leftThreadRef.get().foreach(_.interrupt()))
+            case Exit.Failure(e2) =>
+              trySet(() => Eru.fail(e2), () => leftThreadRef.get().foreach(_.interrupt()))
+            case Exit.Die(t) =>
+              trySet(() => Eru.fail(t), () => leftThreadRef.get().foreach(_.interrupt()))
+            case Exit.Interrupt(_, _) =>
+              trySet(
+                () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
+                () => leftThreadRef.get().foreach(_.interrupt())
+              )
+          }
+        } catch {
+          case t: Throwable =>
             trySet(() => Eru.effectTotal(throw t), () => leftThreadRef.get().foreach(_.interrupt()))
-          case Exit.Interrupt(_, _) =>
-            trySet(
-              () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
-              () => leftThreadRef.get().foreach(_.interrupt())
-            )
         }
       }
 

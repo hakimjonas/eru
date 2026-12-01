@@ -134,6 +134,10 @@ object RuntimeExtensions {
 
     /** Races this effect against another, returning the first result to complete.
       *
+      * A participant's typed error, including a `Throwable`, fails the race through the returned
+      * effect's error channel and is observed by `attempt`, `mapError`, and `ensure`; a `Throwable`
+      * crossing a fiber boundary is still `Exit.Die` under `Result.toExit`.
+      *
       * The losing effect's thread receives an interrupt; the race does not wait for the loser's
       * finalizers to run.
       *
@@ -146,6 +150,9 @@ object RuntimeExtensions {
       runtime.race(self, that)
 
     /** Adds a timeout to this effect, failing with TimeoutException if not completed in time.
+      *
+      * A `Throwable` from the computation fails the timeout through the error channel, so `attempt`
+      * and `mapError` observe it; only a real timeout produces `TimeoutException`.
       *
       * @param duration
       *   maximum duration to wait for completion

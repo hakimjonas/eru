@@ -109,20 +109,24 @@ val result = failedProgram.attempt.unsafeRunSync()
 assert(cleaned == true)
 ```
 
-### Defect path
+### Throwable failure path
 
 ```scala
 var cleaned = false
-val defectProgram = Eru.effect { throw new RuntimeException("crash") }
+val throwableProgram = Eru.effect { throw new RuntimeException("crash") }
   .ensure(Eru.effect { cleaned = true })
 
 try {
-  defectProgram.unsafeRunSync()
+  throwableProgram.unsafeRunSync()
 } catch {
   case _: RuntimeException => ()
 }
 assert(cleaned == true)
 ```
+
+A `Throwable` from `Eru.effect` is a typed failure inside the run: `attempt` returns it as
+`Result.Failure` and `ensure` runs. It becomes `Exit.Die` only at an `Exit` boundary
+(`Result.toExit`), and `unsafeRunSync` rethrows it at the top.
 
 ## Advanced resource patterns
 

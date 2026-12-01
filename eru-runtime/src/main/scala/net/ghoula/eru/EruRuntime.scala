@@ -384,6 +384,10 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
     *   - If only the second effect is pure, it wins immediately
     *   - If both effects are computations, they race concurrently
     *
+    * A participant's typed error, including a `Throwable`, fails the race through the returned
+    * effect's error channel and is observed by `attempt`, `mapError`, and `ensure`; a `Throwable`
+    * crossing a fiber boundary is still `Exit.Die` under `Result.toExit`.
+    *
     * When actual racing occurs, the loser's thread receives an interrupt; the race does not wait
     * for the loser's finalizers to run.
     *
