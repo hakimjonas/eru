@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   permitting applications to link and use the libraries without license obligations on
   application code.
 
+### Fixed
+
+- **Race/timeout Throwable delivery** — a race participant's `Throwable` now fails the race
+  through the error channel, so `attempt`, `mapError`, `recover`, and `ensure` observe it while
+  `unsafeRunSync` still throws it and `Result.toExit` still reports `Exit.Die`.
+- **Fatal race participants** — a fatal error in a race participant now releases the race latch
+  and is rethrown on the caller instead of hanging or letting the other participant or the timeout
+  win. A fatal that arrives after the other participant has already won is not surfaced.
+
 ## [1.0.0-alpha] - 2026-08
 
 Initial public release.
