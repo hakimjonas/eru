@@ -183,7 +183,7 @@ lazy val eruTestkit = (project in file("eru-testkit"))
     Test / fork := true,
     Test / javaOptions ++= Seq(
       "-XX:+UseShenandoahGC",
-      "-Xss4m",
+      "-Xss8m",
       "-Xms2G",
       "-Xmx2G",
       "-Djava.util.concurrent.ForkJoinPool.common.parallelism=4"
