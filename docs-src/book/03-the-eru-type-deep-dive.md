@@ -125,7 +125,7 @@ println(s"First: $first, Second: $second")
 ### From other types
 
 ```scala mdoc
-import scala.util.{Try, Success, Failure}
+import scala.util.Try
 
 // From Try
 val fromTry: Eru[Throwable, Int] = Eru.fromTry(Try(10 / 2))
