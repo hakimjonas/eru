@@ -2,8 +2,6 @@
 ThisBuild / organization := "net.ghoula"
 ThisBuild / versionScheme := Some("early-semver")
 ThisBuild / scalaVersion := "3.9.0"
-ThisBuild / semanticdbEnabled := true
-ThisBuild / semanticdbVersion := scalafixSemanticdb.revision
 
 /* ===== Publishing Settings =====
  *
@@ -31,14 +29,6 @@ ThisBuild / scmInfo := Some(
 )
 
 /* ===== Compiler Settings ===== */
-lazy val sharedScalacOptions = Seq(
-  "-deprecation",
-  "-feature",
-  "-Werror",
-  "-Wunused:all",
-  "-Wrecurse-with-default",
-  "-no-indent"
-)
 
 /* Less strict for tests. */
 lazy val testScalacOptions = Seq(
@@ -50,9 +40,8 @@ lazy val testScalacOptions = Seq(
 
 /* ===== Common Settings ===== */
 lazy val commonSettings = Seq(
-  scalacOptions ++= sharedScalacOptions,
-  Test / scalacOptions ++= testScalacOptions,
-  javacOptions ++= Seq("--release", "25")
+  ghoulaScalacOptionsExtra := Seq("-Wrecurse-with-default"),
+  Test / scalacOptions ++= testScalacOptions
 )
 
 /* ===== Project Definitions ===== */
@@ -121,7 +110,7 @@ lazy val root = (project in file("."))
     addCommandAlias("prepare", "scalafmtAll; scalafmtSbt; scalafixAll; Test/compile"),
     addCommandAlias(
       "check",
-      "scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck"
+      "ghoulaCheckVersions; scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck"
     ),
 
     /* Core test commands. */
@@ -221,6 +210,10 @@ lazy val docs = project
      * the resolved dependency graph; re-add if watch-mode preview is ever wanted.
      */
     excludeDependencies += ExclusionRule("io.undertow", "*"),
+    // The book teaches indentation-based Scala 3 and uses stub parameters.
+    // -no-indent and -Wunused:all from the shared base are not applied here; -Werror stays.
+    Compile / scalacOptions -= "-no-indent",
+    Compile / scalacOptions -= "-Wunused:all",
     mdocIn := file("docs-src"),
     mdocOut := (ThisBuild / baseDirectory).value / "eru-docs" / "target" / "mdoc",
     mdocVariables := Map(

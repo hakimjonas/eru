@@ -366,7 +366,6 @@ Pure program representation: `Eru[E, A]` is an immutable, total description of a
 
 ```scala mdoc
 import net.ghoula.eru.prelude.*
-import net.ghoula.eru.prelude.given
 
 // This creates a description - no side effects happen yet
 val program: Eru[Nothing, String] = Eru.succeed("Hello, Eru!")
