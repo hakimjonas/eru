@@ -2,8 +2,9 @@
 
 > **Archived.** Development moved to
 > [`ardaproject/arda-scala`](https://github.com/ardaproject/arda-scala).
-> Published artifacts are now `"org.ardaproject" %% "<module>" % "1.1.0-alpha.2"`
-> for eru-core, eru-runtime, eru-testkit; the old `net.ghoula` releases remain on Maven Central as historical versions.
+> Published artifacts are now under `org.ardaproject` at version `1.1.0-alpha.2`
+> (`eru-core_3`, `eru-runtime_3`, `eru-testkit_3`); the old `net.ghoula` releases
+> remain on Maven Central as historical versions.
 
 Eru is an effect system for Scala 3 that runs on Java virtual threads. Every program is a value of type `Eru[E, A]`; `E` is the error channel, and Scala 3 union types keep each possible failure visible at compile time. Operations that may block indefinitely return `Suspending[E, A]`, a type with no synchronous run method, so code that can deadlock does not compile. `bracket` and `ensure` tie resource cleanup to a resource's scope.
 
